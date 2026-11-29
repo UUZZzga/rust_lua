@@ -687,11 +687,11 @@ fn lua_l_where<'a>(state: &LuaState<'a>, level: usize) -> String {
             Some(rel) => {
                 let i = barrier + rel;
                 (
-                    state.call_stack[i].func,
+                    state.call_stack[i].func as usize,
                     state
                         .call_stack
                         .get(i + 1)
-                        .map_or(0, |f| f.return_pc.saturating_sub(1)),
+                        .map_or(0, |f| (f.return_pc as usize).saturating_sub(1)),
                 )
             }
             None if level == cs_len + 1 => {
@@ -699,7 +699,10 @@ fn lua_l_where<'a>(state: &LuaState<'a>, level: usize) -> String {
                     Some(f) => f,
                     None => return String::new(),
                 };
-                (r0.base.saturating_sub(1), r0.return_pc.saturating_sub(1))
+                (
+                    (r0.base as usize).saturating_sub(1),
+                    (r0.return_pc as usize).saturating_sub(1),
+                )
             }
             None => return String::new(),
         };

@@ -1126,7 +1126,7 @@ impl VmExecutor {
             Some(TValue::LClosure(c)) => {
                 let fsize = func + 1 + c.proto.max_stack_size as usize;
                 match state.call_stack.last() {
-                    Some(ci) if ci.func == func && ci.top != 0 => ci.top,
+                    Some(ci) if ci.func as usize == func && ci.top != 0 => ci.top as usize,
                     _ => fsize,
                 }
             }
@@ -1534,7 +1534,7 @@ impl VmExecutor {
                         || state
                             .call_stack
                             .last()
-                            .map_or(true, |f| f.func + 1 == state.base),
+                            .map_or(true, |f| f.func as usize + 1 == state.base),
                     "ci/base diverged: op={:?} pc={} base={} ci={:?}",
                     op,
                     cur_pc!(),
@@ -7094,7 +7094,7 @@ impl VmExecutor {
             state.base,
             state.base.saturating_sub(1),
             state.pc, // 调用方已同步为被中断指令
-            tm.event_name(),
+            tm,
             state.proto_flag,
             state.nextraargs,
         ));
@@ -7109,11 +7109,11 @@ impl VmExecutor {
         // 压帧 — return_base=res / return_pc=被中断指令+1 / num_results=META 哨兵
         let saved_closure = std::mem::replace(&mut state.closure, Some(callee));
         state.call_stack.push(CallFrame {
-            func: func_idx,
-            base: state.base,
-            top: func_idx + 1 + fsize,
-            return_base: res,
-            return_pc: state.pc + 1,
+            func: func_idx as u32,
+            base: state.base as u32,
+            top: (func_idx + 1 + fsize) as u32,
+            return_base: res as u32,
+            return_pc: (state.pc + 1) as u32,
             num_results: META_NUM_RESULTS,
             num_params: state.num_params,
             is_vararg: state.is_vararg,
@@ -7201,11 +7201,11 @@ impl VmExecutor {
 
         state.call_stack.push(CallFrame {
             // 被调帧身份 (func/top = C 的 ci->func.p / ci->top.p) + 调用者快照
-            func: a,
-            base: state.base,
-            top: a + 1 + fsize,
-            return_base: a,
-            return_pc: state.pc + 1,
+            func: a as u32,
+            base: state.base as u32,
+            top: (a + 1 + fsize) as u32,
+            return_base: a as u32,
+            return_pc: (state.pc + 1) as u32,
             num_results: nresults,
             num_params: state.num_params,
             is_vararg: state.is_vararg,
@@ -7396,11 +7396,11 @@ impl VmExecutor {
 
                 state.call_stack.push(CallFrame {
                     // 被调帧身份 (func/top = C 的 ci->func.p / ci->top.p) + 调用者快照
-                    func: a,
-                    base: state.base,
-                    top: a + 1 + fsize,
-                    return_base: a,
-                    return_pc: state.pc + 1,
+                    func: a as u32,
+                    base: state.base as u32,
+                    top: (a + 1 + fsize) as u32,
+                    return_base: a as u32,
+                    return_pc: (state.pc + 1) as u32,
                     num_results: nresults,
                     num_params: state.num_params,
                     is_vararg: state.is_vararg,
@@ -8070,7 +8070,7 @@ impl VmExecutor {
                 // ci 记录 — last() 是外层帧, 不得改写其 top。
                 if state.call_stack.len() > state.call_stack_barrier() {
                     if let Some(ci) = state.call_stack.last_mut() {
-                        ci.top = func_slot + 1 + fsize;
+                        ci.top = (func_slot + 1 + fsize) as u32;
                     }
                 }
                 state.lua_frame_ceiling = func_slot + 1 + fsize;
@@ -8329,7 +8329,7 @@ impl VmExecutor {
             // 递减 C 调用深度 (对应 op_call 中递增的 n_ccalls)
             state.n_ccalls = state.n_ccalls.saturating_sub(1);
             // 结果落点 = 调用者槽位（C 的 `ci->func.p - delta`，变参帧下 ≠ `ci->func.p`）
-            let return_base = frame.return_base;
+            let return_base = frame.return_base as usize;
             // 元方法直调帧 (META_NUM_RESULTS): 恒 1 个结果落在 return_base
             // (调用者寄存器, 可低于本帧 func 槽); return_pc = 被中断指令 + 1,
             // 上方已按 frame.return_pc 恢复 — 被中断的 MMBIN/GET* 等由此自然
@@ -8348,9 +8348,9 @@ impl VmExecutor {
             // perf: 直接在栈上 move 结果, 避免中间 Vec 分配
             // 旧实现: Vec::new() + push(take) + 再写回目标位置 → 1 次 malloc + N 次 push
             // 新实现: 先 resize 目标区间, 用 mem::take 直接从源位置移到目标位置
-            state.base = frame.base;
+            state.base = frame.base as usize;
             state.pad_frame_scratch();
-            state.pc = frame.return_pc;
+            state.pc = frame.return_pc as usize;
             state.num_params = frame.num_params;
             state.is_vararg = frame.is_vararg;
             state.proto_flag = frame.proto_flag;
@@ -8398,7 +8398,7 @@ impl VmExecutor {
                 // 会把调用者 [return_base+1, func) 区间的活寄存器 (局部变量!) 一起清掉;
                 // 而 [func, ...) 区间 (压入的 f/p1/p2 + 被调帧 scratch) 归本帧所有。
                 if is_meta {
-                    Self::clear_meta_frame(state, frame.func, return_base);
+                    Self::clear_meta_frame(state, frame.func as usize, return_base);
                 } else {
                     Self::smart_clear_stack(state, return_base + num_results as usize);
                 }
@@ -8496,7 +8496,7 @@ impl VmExecutor {
             // 递减 C 调用深度 (对应 op_call 中递增的 n_ccalls)
             state.n_ccalls = state.n_ccalls.saturating_sub(1);
             // 结果落点 = 调用者槽位（C 的 `ci->func.p - delta`，变参帧下 ≠ `ci->func.p`）
-            let return_base = frame.return_base;
+            let return_base = frame.return_base as usize;
             // 元方法直调帧 (META_NUM_RESULTS): 期望 1 个结果 (元方法返回了 0 个值
             // → 结果槽填 nil), 清算边界 = 本帧 func 槽 (见 op_return_finish 注释)
             let is_meta = frame.num_results == META_NUM_RESULTS;
@@ -8508,9 +8508,9 @@ impl VmExecutor {
             }
             // close 成功: 弹出 call_info (对应 C 的 luaD_poscall: L->ci = L->ci->previous)
             state.call_info.pop();
-            state.base = frame.base;
+            state.base = frame.base as usize;
             state.pad_frame_scratch();
-            state.pc = frame.return_pc;
+            state.pc = frame.return_pc as usize;
             state.num_params = frame.num_params;
             state.is_vararg = frame.is_vararg;
             state.proto_flag = frame.proto_flag;
@@ -8532,7 +8532,7 @@ impl VmExecutor {
                 }
                 // 元方法帧: 清算边界 = 本帧 func 槽 (见 clear_meta_frame 注释)
                 if is_meta {
-                    Self::clear_meta_frame(state, frame.func, return_base);
+                    Self::clear_meta_frame(state, frame.func as usize, return_base);
                 } else {
                     Self::smart_clear_stack(state, target_len);
                 }
@@ -8646,7 +8646,7 @@ impl VmExecutor {
             // 递减 C 调用深度 (对应 op_call 中递增的 n_ccalls)
             state.n_ccalls = state.n_ccalls.saturating_sub(1);
             // 结果落点 = 调用者槽位（C 的 `ci->func.p - delta`，变参帧下 ≠ `ci->func.p`）
-            let return_base = frame.return_base;
+            let return_base = frame.return_base as usize;
             // 元方法直调帧 (META_NUM_RESULTS): 恒 1 个结果落在 return_base,
             // 清算边界 = 本帧 func 槽 (见 op_return_finish 注释)
             let is_meta = frame.num_results == META_NUM_RESULTS;
@@ -8659,9 +8659,9 @@ impl VmExecutor {
             }
             // close 成功: 弹出 call_info (对应 C 的 luaD_poscall: L->ci = L->ci->previous)
             state.call_info.pop();
-            state.base = frame.base;
+            state.base = frame.base as usize;
             state.pad_frame_scratch();
-            state.pc = frame.return_pc;
+            state.pc = frame.return_pc as usize;
             state.num_params = frame.num_params;
             state.is_vararg = frame.is_vararg;
             state.proto_flag = frame.proto_flag;
@@ -8687,7 +8687,7 @@ impl VmExecutor {
                 }
                 // 元方法帧: 清算边界 = 本帧 func 槽 (不得清除调用者活寄存器)
                 if is_meta {
-                    Self::clear_meta_frame(state, frame.func, return_base);
+                    Self::clear_meta_frame(state, frame.func as usize, return_base);
                 } else {
                     Self::smart_clear_stack(state, target_len);
                 }
@@ -9021,11 +9021,11 @@ impl VmExecutor {
                 // cur_proto 派生自 closure: 帧不存 code/constants/protos
                 state.call_stack.push(CallFrame {
                     // 被调迭代器帧身份：函数值被复制到 ra+3
-                    func: ra + 3,
-                    base: state.base,
-                    top: ra + 4 + fsize,
-                    return_base: ra + 3,
-                    return_pc: state.pc + 1,
+                    func: (ra + 3) as u32,
+                    base: state.base as u32,
+                    top: (ra + 4 + fsize) as u32,
+                    return_base: (ra + 3) as u32,
+                    return_pc: (state.pc + 1) as u32,
                     num_results: nresults,
                     num_params: state.num_params,
                     is_vararg: state.is_vararg,
@@ -9618,9 +9618,9 @@ impl VmExecutor {
             let _top_now = state.top;
             let _stack_len = state.stack.len();
             if let Some(ci) = state.current_frame_ci_mut() {
-                ci.func += totalargs + 1;
-                ci.top += totalargs + 1;
-                debug_assert!(_top_now <= ci.top && ci.top < _stack_len);
+                ci.func += (totalargs + 1) as u32;
+                ci.top += (totalargs + 1) as u32;
+                debug_assert!(_top_now <= ci.top as usize && (ci.top as usize) < _stack_len);
             }
             state.base += totalargs + 1;
 
@@ -9658,10 +9658,10 @@ impl VmExecutor {
         let frame_end = match state.current_frame_ci() {
             Some(ci) => {
                 debug_assert_eq!(
-                    ci.top, proto_frame_end,
+                    ci.top as usize, proto_frame_end,
                     "ci.top 与帧函数 proto 声明的帧上界不一致"
                 );
-                ci.top
+                ci.top as usize
             }
             None => proto_frame_end,
         };

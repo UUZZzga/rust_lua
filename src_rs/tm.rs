@@ -424,7 +424,7 @@ fn push_meta_call_entry<'a>(
         caller_base,
         caller_func,
         caller_pc,
-        tm.event_name(),
+        tm,
         caller_proto_flag,
         caller_nextraargs,
     ));

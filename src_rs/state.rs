@@ -12,7 +12,7 @@ use crate::objects::{
 use crate::strings::{lua_string_as_str, lua_string_len, StringTable, MEMERRMSG};
 use crate::table::Table;
 use crate::tm::DefaultMetatables;
-use crate::tm::{init_tmnames, TM_N};
+use crate::tm::{init_tmnames, TagMethod, TM_N};
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::ptr::NonNull;
@@ -837,7 +837,7 @@ impl<'a> LuaState<'a> {
     pub fn cur_func(&self) -> usize {
         // floor 化: pcall 窗口内无内层帧时 last() 是外层帧 — 以 barrier 为界回退 base-1
         if self.call_stack.len() > self.call_stack_barrier() {
-            self.call_stack.last().unwrap().func
+            self.call_stack.last().unwrap().func as usize
         } else {
             self.base.saturating_sub(1)
         }
@@ -854,7 +854,7 @@ impl<'a> LuaState<'a> {
         }
         let func = self.base - 1;
         match self.call_stack.last() {
-            Some(ci) if ci.func == func => Some(ci),
+            Some(ci) if ci.func as usize == func => Some(ci),
             _ => None,
         }
     }
@@ -867,7 +867,7 @@ impl<'a> LuaState<'a> {
         }
         let func = self.base - 1;
         match self.call_stack.last_mut() {
-            Some(ci) if ci.func == func => Some(ci),
+            Some(ci) if ci.func as usize == func => Some(ci),
             _ => None,
         }
     }
@@ -944,8 +944,8 @@ impl<'a> LuaState<'a> {
         // 快路径: 本帧自己的 CallFrame (`ci.func == base-1` 只可能是当前 Lua 帧的压帧),
         // 命中时直接用 `ci.top`, 免去 `stack[func]` 的类型判别与 Proto 依赖链。
         if let Some(ci) = self.call_stack.last() {
-            if ci.func == func && ci.top != 0 {
-                return ci.top;
+            if ci.func as usize == func && ci.top != 0 {
+                return ci.top as usize;
             }
         }
         match self.stack.get(func) {
@@ -972,8 +972,8 @@ impl<'a> LuaState<'a> {
         // 16B TValue 读 + Rc→Proto 依赖链; profile 中本函数 CPI≈0.95 正是这条链)。
         // 栈顶帧的 `func == base-1` 只可能来自本帧的 Lua 调用压帧, 故无需再验类型。
         if let Some(ci) = self.call_stack.last() {
-            if ci.func == func && ci.top != 0 {
-                self.lua_frame_ceiling = ci.top;
+            if ci.func as usize == func && ci.top != 0 {
+                self.lua_frame_ceiling = ci.top as usize;
                 return;
             }
         }
@@ -3305,8 +3305,9 @@ pub enum CallInfoEntry<'a> {
         base: u32,
         func: u32,
         saved_pc: u32,
-        /// 元方法事件名（`"index"` / `"add"` …），静态字符串
-        name: &'static str,
+        /// 元方法事件 (`TagMethod as u8`) — 比 `&'static str` 省 16 字节，
+        /// 名称经 [`TagMethod::from_u8`] 静态表直取。
+        tm: u8,
         nextraargs: i32,
         proto_flag: u8,
     },
@@ -3349,7 +3350,7 @@ impl<'a> CallInfoEntry<'a> {
         base: usize,
         func: usize,
         saved_pc: usize,
-        name: &'static str,
+        tm: TagMethod,
         proto_flag: u8,
         nextraargs: i32,
     ) -> Self {
@@ -3357,7 +3358,7 @@ impl<'a> CallInfoEntry<'a> {
             base: base as u32,
             func: func as u32,
             saved_pc: saved_pc as u32,
-            name,
+            tm: tm as u8,
             nextraargs,
             proto_flag,
         }
@@ -3388,7 +3389,7 @@ impl<'a> CallInfoEntry<'a> {
     pub fn name(&self) -> Option<&'static str> {
         match self {
             Self::Lua { .. } => None,
-            Self::Meta { name, .. } => Some(*name),
+            Self::Meta { tm, .. } => TagMethod::from_u8(*tm).map(|t| t.event_name()),
             Self::Full(f) => f.name,
         }
     }
@@ -3407,9 +3408,9 @@ impl<'a> CallInfoEntry<'a> {
     #[inline]
     pub fn base(&self, call_stack: &[crate::objects::CallFrame<'a>]) -> usize {
         match self {
-            Self::Lua { frame_idx, .. } => {
-                call_stack.get(*frame_idx as usize).map_or(0, |f| f.base)
-            }
+            Self::Lua { frame_idx, .. } => call_stack
+                .get(*frame_idx as usize)
+                .map_or(0, |f| f.base as usize),
             Self::Meta { base, .. } => *base as usize,
             Self::Full(f) => f.base,
         }
@@ -3425,7 +3426,7 @@ impl<'a> CallInfoEntry<'a> {
         match self {
             Self::Lua { frame_idx, .. } => call_stack
                 .get(*frame_idx as usize)
-                .map_or(0, |f| f.base.saturating_sub(1)),
+                .map_or(0, |f| (f.base as usize).saturating_sub(1)),
             Self::Meta { func, .. } => *func as usize,
             Self::Full(f) => f.func,
         }
@@ -3437,7 +3438,7 @@ impl<'a> CallInfoEntry<'a> {
         match self {
             Self::Lua { frame_idx, .. } => call_stack
                 .get(*frame_idx as usize)
-                .map_or(0, |f| f.return_pc.saturating_sub(1)),
+                .map_or(0, |f| (f.return_pc as usize).saturating_sub(1)),
             Self::Meta { saved_pc, .. } => *saved_pc as usize,
             Self::Full(f) => f.saved_pc,
         }
@@ -3486,7 +3487,7 @@ impl<'a> CallInfoEntry<'a> {
         match self {
             Self::Lua { frame_idx, .. } => call_stack
                 .get(*frame_idx as usize)
-                .and_then(|f| stack.get(f.func))
+                .and_then(|f| stack.get(f.func as usize))
                 .and_then(|v| match v {
                     TValue::LClosure(c) => Some(c),
                     _ => None,
@@ -3540,7 +3541,7 @@ pub fn materialize_entry_slices<'a>(
             base,
             func,
             saved_pc,
-            name,
+            tm,
             nextraargs,
             proto_flag,
         } => FullCallInfo {
@@ -3553,7 +3554,7 @@ pub fn materialize_entry_slices<'a>(
             base: *base as usize,
             func: *func as usize,
             saved_pc: *saved_pc as usize,
-            name: Some(*name),
+            name: TagMethod::from_u8(*tm).map(|t| t.event_name()),
             namewhat: "metamethod",
             proto_flag: *proto_flag,
             nextraargs: *nextraargs,
@@ -3565,13 +3566,13 @@ pub fn materialize_entry_slices<'a>(
             Some(f) => FullCallInfo {
                 is_c: false,
                 is_tailcall: *is_tailcall,
-                closure: stack.get(f.func).and_then(|v| match v {
+                closure: stack.get(f.func as usize).and_then(|v| match v {
                     TValue::LClosure(c) => Some(c.clone()),
                     _ => None,
                 }),
-                base: f.base,
-                func: f.base.saturating_sub(1),
-                saved_pc: f.return_pc.saturating_sub(1),
+                base: f.base as usize,
+                func: (f.base as usize).saturating_sub(1),
+                saved_pc: (f.return_pc as usize).saturating_sub(1),
                 name: None,
                 namewhat: "",
                 proto_flag: f.proto_flag,

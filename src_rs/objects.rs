@@ -2205,15 +2205,16 @@ unsafe impl<'a> crate::alloc::RcPayload for Udata<'a> {
 #[derive(Debug, Clone)]
 pub struct CallFrame<'a> {
     /// 被调帧函数槽（C 的 `ci->func.p`；VARARGPREP 会调整）
-    pub func: usize,
+    /// perf: 栈索引恒 < MAXSTACK (1M), 用 u32 —— 结构体 72→48B, 每次压帧少拷 24B。
+    pub func: u32,
     /// 调用者基址（返回时写回 `state.base`）—— 不是本帧的 `func + 1`
-    pub base: usize,
+    pub base: u32,
     /// 被调帧栈顶（C 的 `ci->top.p`；VARARGPREP 会调整）
-    pub top: usize,
+    pub top: u32,
     /// 返回值落点（调用者寄存器空间里本次调用的函数槽，见上）
-    pub return_base: usize,
+    pub return_base: u32,
     /// 调用者被中断处的下一条 pc（返回后写回 `state.pc`）
-    pub return_pc: usize,
+    pub return_pc: u32,
     pub num_results: i32,
     pub num_params: u8,
     pub is_vararg: bool,
