@@ -3418,15 +3418,13 @@ impl VmExecutor {
     /// 语义与 `*slot = val` 完全一致, 只去掉常见情形的一次 drop 分派。
     #[inline(always)]
     unsafe fn write_scratch_slot<'a>(slot: *mut TValue<'a>, val: TValue<'a>) {
-        if matches!(
-            &*slot,
-            TValue::Nil(_) | TValue::Boolean(_) | TValue::Integer(_) | TValue::Float(_)
-        ) {
-            slot.write(val);
-        } else {
+        // perf: 单条 tag 比较 (持有引用的 8 个变体 tag 连续且 >= 7) — 与 write_stack 同款;
+        // 旧写法 matches! 四个 trivial 变体需要掩码/多次比较, 且漏掉 LCFn/BuiltinFn
+        // 这两个同样无需 drop 的变体。
+        if Self::old_slot_holds_ref(&*slot) {
             std::ptr::drop_in_place(slot);
-            slot.write(val);
         }
+        slot.write(val);
     }
 
     /// 仅诊断构建（`probe_wstack`）与安全构建（`not(fast_unsafe)`）可达 —— 默认构建下
@@ -8584,7 +8582,14 @@ impl VmExecutor {
                     Self::fast_resize_stack_nil(state, target_len);
                 }
                 for i in 0..num_results as usize {
-                    state.stack[return_base + i] = TValue::Nil(NilKind::Strict);
+                    // perf: write_stack 把「旧值释放」出线到 drop_queue (旧值可能是
+                    // 调用者槽里的函数对象), 返回路径只剩 tag 比较 + 16B 写。
+                    Self::write_stack(
+                        &mut state.drop_queue,
+                        &mut state.stack,
+                        return_base + i,
+                        TValue::Nil(NilKind::Strict),
+                    );
                 }
                 // 元方法帧: 清算边界 = 本帧 func 槽 (见 clear_meta_frame 注释)
                 if is_meta {
@@ -8732,11 +8737,19 @@ impl VmExecutor {
                 }
                 // num_results >= 1 时写入 val; num_results == 0 时丢弃 val (drop 由赋值语句完成)
                 if num_results >= 1 {
-                    state.stack[return_base] = val;
+                    // perf: 与 write_stack 同款「单条 tag 比较 + 出线 drop」—— 旧写法
+                    // `state.stack[..] = val` 对 trivial 旧值也要白跑一次 drop_glue 调用
+                    // (返回路径每次 1 次, profile 中 drop_glue<TValue> 合计 7%)。
+                    Self::write_stack(&mut state.drop_queue, &mut state.stack, return_base, val);
                 }
                 // 剩余位置填 Nil (num_results > 1 时, 期望返回值多于实际返回值)
                 for i in 1..num_results as usize {
-                    state.stack[return_base + i] = TValue::Nil(NilKind::Strict);
+                    Self::write_stack(
+                        &mut state.drop_queue,
+                        &mut state.stack,
+                        return_base + i,
+                        TValue::Nil(NilKind::Strict),
+                    );
                 }
                 // 元方法帧: 清算边界 = 本帧 func 槽 (不得清除调用者活寄存器)
                 if is_meta {
@@ -8749,7 +8762,7 @@ impl VmExecutor {
                 if state.stack.len() < return_base + 1 {
                     Self::fast_resize_stack_nil(state, return_base + 1);
                 }
-                state.stack[return_base] = val;
+                Self::write_stack(&mut state.drop_queue, &mut state.stack, return_base, val);
                 Self::smart_clear_stack(state, return_base + 1);
             }
             Ok(None)
@@ -8765,7 +8778,7 @@ impl VmExecutor {
             // 把返回值放到本帧函数槽（入口帧没有 ci 记录，此时 = base - 1）
             let result_base = state.cur_func();
             if state.base > 0 && result_base < state.top {
-                state.stack[result_base] = val;
+                Self::write_stack(&mut state.drop_queue, &mut state.stack, result_base, val);
             }
             // pcall 正常返回 continuation 检查 (nret=1)
             if Self::finish_pcall_return(state, 1, result_base)? {
