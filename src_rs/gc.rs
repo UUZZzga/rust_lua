@@ -2596,7 +2596,6 @@ impl<'a> LuaState<'a> {
             let saved_base = self.base;
             let saved_pc = self.pc;
             let saved_closure = self.closure.clone();
-            let saved_proto_flag = self.proto_flag;
             let saved_nextraargs = self.nextraargs;
             self.push_value(gc_func);
             self.push_value(obj_val);
@@ -2609,7 +2608,7 @@ impl<'a> LuaState<'a> {
                 self.pc,
                 Some("__gc"),
                 "metamethod",
-                self.proto_flag,
+                self.cur_proto_flag(),
                 self.nextraargs,
             ));
 
@@ -2634,7 +2633,6 @@ impl<'a> LuaState<'a> {
             self.base = saved_base;
             self.pc = saved_pc;
             self.closure = saved_closure;
-            self.proto_flag = saved_proto_flag;
             self.nextraargs = saved_nextraargs;
 
             // 同步 finalizer 修改的 closed upvalue 值回主线程栈

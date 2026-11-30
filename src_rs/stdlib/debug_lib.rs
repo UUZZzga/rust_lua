@@ -221,7 +221,7 @@ fn get_frame_info<'a>(state: &LuaState<'a>, level: i32) -> Option<FrameInfo<'a>>
                 base: state.base,
                 func: state.cur_func(),
                 pc: state.pc,
-                proto_flag: state.proto_flag,
+                proto_flag: closure.proto.flag,
                 nextraargs: state.nextraargs,
                 closure: Some(closure.clone()),
                 limit,
@@ -1607,7 +1607,7 @@ fn get_local_from_thread<'a>(
 
             // 负数索引 (vararg)
             if nvar < 0 {
-                if (ctx.proto_flag & PF_VAHID) != 0 {
+                if (proto.flag & PF_VAHID) != 0 {
                     let nextra = ctx.nextraargs;
                     if nvar >= -nextra {
                         let pos = (ctx.cur_func() as i32) - nextra - (nvar + 1);
@@ -1773,7 +1773,7 @@ fn set_local_from_thread<'a>(
 
             // 负数索引 (vararg)
             if nvar < 0 {
-                if (ctx.proto_flag & PF_VAHID) != 0 {
+                if (proto.flag & PF_VAHID) != 0 {
                     let nextra = ctx.nextraargs;
                     if nvar >= -nextra {
                         let pos = (ctx.cur_func() as i32) - nextra - (nvar + 1);

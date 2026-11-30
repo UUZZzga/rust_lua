@@ -2193,8 +2193,9 @@ unsafe impl<'a> crate::alloc::RcPayload for Udata<'a> {
 /// **调用者寄存器快照** —— 返回时原样写回 `state`:
 /// - `base`: 调用者的基址（返回时写回 `state.base`；**不是**本帧的 `func + 1`）；
 /// - `code`/`constants`/`protos`/`return_pc`（调用者被中断处的下一条 pc，
-///   对应 C 的 `ci->u.l.savedpc`）/`num_params`/`is_vararg`/`proto_flag`/
-///   `nextraargs`/`caller_closure`/`tbc_list`；
+///   对应 C 的 `ci->u.l.savedpc`）/`nextraargs`/`caller_closure`/`tbc_list`；
+///   `num_params`/`is_vararg`/`proto_flag` 不存快照 —— 返回时由
+///   `caller_closure.proto` 重新派生（`LuaState::sync_proto_view`）。
 /// - `return_base`: 返回值落点 = 调用者寄存器空间里本次调用的函数槽（op_call 的
 ///   `a`）。定参帧 = `func`；**变参帧 ≠ `func`**（`func` 被上移，调用者槽位不动；
 ///   C 用 `ci->func.p - delta` 现算，`delta = nextraargs + numparams + 1`）。
@@ -2216,9 +2217,9 @@ pub struct CallFrame<'a> {
     /// 调用者被中断处的下一条 pc（返回后写回 `state.pc`）
     pub return_pc: u32,
     pub num_results: i32,
-    pub num_params: u8,
-    pub is_vararg: bool,
-    pub proto_flag: u8,
+    /// 元方法帧的 nextraargs 快照仍在帧内（运行时值，无法由 proto 推导）。
+    /// 调用者的 `num_params`/`is_vararg`/`proto_flag` 不再存帧 —— 三者恒可由
+    /// `caller_closure.proto` 推导（见 `LuaState::sync_proto_view`）。
     pub nextraargs: i32,
     /// 调用者闭包句柄（C 的 `ci_func(ci)` 指针）。
     /// 返回时写回 `state.closure`，恢复调用者的 GETUPVAL/SETUPVAL 上下文。

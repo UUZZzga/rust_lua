@@ -462,9 +462,7 @@ pub(crate) fn call_tm_res<'a>(
     // name = 事件名 (如 "index", "add"), namewhat = "metamethod"
     let caller_base = state.base;
     let caller_pc = state.pc;
-    let caller_num_params = state.num_params;
-    let caller_is_vararg = state.is_vararg;
-    let caller_proto_flag = state.proto_flag;
+    let caller_proto_flag = state.cur_proto_flag();
     let caller_nextraargs = state.nextraargs;
     // perf: 不再预先 clone 调用者闭包 —— 非 yield 路径由 pcall_impl 自行恢复,
     // 本保护结构里的 saved_closure 只在 yield 穿出时才被 consumer 读取,
@@ -496,9 +494,6 @@ pub(crate) fn call_tm_res<'a>(
             saved_base: caller_base,
             saved_pc: caller_pc,
             saved_mret_end: state.mret_end,
-            saved_num_params: caller_num_params,
-            saved_is_vararg: caller_is_vararg,
-            saved_proto_flag: caller_proto_flag,
             saved_nextraargs: caller_nextraargs,
             saved_closure: None,
             saved_tbc_list: caller_tbc_list,
@@ -643,9 +638,7 @@ pub(crate) fn call_tm<'a>(
 
     let caller_base = state.base;
     let caller_pc = state.pc;
-    let caller_num_params = state.num_params;
-    let caller_is_vararg = state.is_vararg;
-    let caller_proto_flag = state.proto_flag;
+    let caller_proto_flag = state.cur_proto_flag();
     let caller_nextraargs = state.nextraargs;
     // perf: 不再预先 clone 调用者闭包 —— 非 yield 路径由 pcall_impl 自行恢复,
     // 本保护结构里的 saved_closure 只在 yield 穿出时才被 consumer 读取,
@@ -676,9 +669,6 @@ pub(crate) fn call_tm<'a>(
             saved_base: caller_base,
             saved_pc: caller_pc,
             saved_mret_end: state.mret_end,
-            saved_num_params: caller_num_params,
-            saved_is_vararg: caller_is_vararg,
-            saved_proto_flag: caller_proto_flag,
             saved_nextraargs: caller_nextraargs,
             saved_closure: None,
             saved_tbc_list: caller_tbc_list,
@@ -839,7 +829,7 @@ fn call_close_method_inner<'a>(
         caller_pc,
         Some("close"),
         "metamethod",
-        state.proto_flag,
+        state.cur_proto_flag(),
         state.nextraargs,
     ));
 
@@ -854,9 +844,6 @@ fn call_close_method_inner<'a>(
             // C 的 `ci->u2.nres`: __close 从 OP_RETURN/OP_CLOSE 被调起, 被中断帧的
             // MULTRET 计数必须在此刻捕获 —— continuation 重新执行 OP_RETURN 时用。
             saved_mret_end: state.mret_end,
-            saved_num_params: 0,
-            saved_is_vararg: false,
-            saved_proto_flag: 0,
             saved_nextraargs: 0,
             saved_closure: None,
             saved_tbc_list: None,

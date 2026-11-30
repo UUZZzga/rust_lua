@@ -1582,9 +1582,6 @@ fn setup_first_resume<'a>(
     if let TValue::LClosure(closure) = &func {
         // Lua 函数: 执行上下文派生自 closure.proto（cur_proto），无需单独加载
         co.pc = 0;
-        co.num_params = closure.proto.num_params;
-        co.is_vararg = closure.proto.is_vararg();
-        co.proto_flag = closure.proto.flag;
         co.nextraargs = 0;
         co.closure = Some(closure.clone());
         co.open_upval = NO_UPVAL;
@@ -1658,9 +1655,6 @@ fn setup_first_resume<'a>(
         fake_proto.code = Rc::new(vec![call_inst, return_inst]);
         co.fallback_proto = Rc::new(fake_proto);
         co.pc = 0;
-        co.num_params = nargs as u8;
-        co.is_vararg = false;
-        co.proto_flag = 0;
         co.nextraargs = 0;
         co.closure = None;
         co.open_upval = NO_UPVAL;

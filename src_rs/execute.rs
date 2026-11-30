@@ -2345,9 +2345,6 @@ impl VmExecutor {
                 // cur_proto 派生自 closure，无需单独恢复 code/constants/protos
                 state.base = pp.saved_base;
                 state.pc = pp.saved_pc;
-                state.num_params = pp.saved_num_params;
-                state.is_vararg = pp.saved_is_vararg;
-                state.proto_flag = pp.saved_proto_flag;
                 state.nextraargs = pp.saved_nextraargs;
                 state.closure = pp.saved_closure;
                 state.tbc_list = pp.saved_tbc_list;
@@ -2488,9 +2485,6 @@ impl VmExecutor {
                     state.base = protection.saved_base;
                     state.recompute_lua_frame_ceiling();
                     state.pc = protection.saved_pc;
-                    state.num_params = protection.saved_num_params;
-                    state.is_vararg = protection.saved_is_vararg;
-                    state.proto_flag = protection.saved_proto_flag;
                     state.nextraargs = protection.saved_nextraargs;
                     state.closure = protection.saved_closure;
                     state.tbc_list = protection.saved_tbc_list;
@@ -2969,7 +2963,7 @@ impl VmExecutor {
                 if i == state.base {
                     markers.push_str(" <-- base");
                 }
-                if i == state.base + state.num_params as usize {
+                if i == state.base + state.cur_proto().num_params as usize {
                     markers.push_str(" <-- after params");
                 }
                 output.push_str(&format!(
@@ -3457,8 +3451,8 @@ impl VmExecutor {
 
             eprintln!("\n--- 栈帧信息 ---");
             eprintln!("  Base 寄存器起始: {}", state.base);
-            eprintln!("  参数数量: {}", state.num_params);
-            eprintln!("  是否可变参数: {}", state.is_vararg);
+            eprintln!("  参数数量: {}", state.cur_proto().num_params);
+            eprintln!("  是否可变参数: {}", state.cur_proto().is_vararg());
             eprintln!("  代码长度: {} 条指令", state.cur_proto().code.len());
 
             if !state.closure_upvals().borrow().is_empty() {
@@ -3659,9 +3653,6 @@ impl VmExecutor {
         state.base = protection.saved_base;
         state.recompute_lua_frame_ceiling();
         state.pc = protection.saved_pc; // 指向被中断的指令
-        state.num_params = protection.saved_num_params;
-        state.is_vararg = protection.saved_is_vararg;
-        state.proto_flag = protection.saved_proto_flag;
         state.nextraargs = protection.saved_nextraargs;
         state.closure = protection.saved_closure;
         state.tbc_list = protection.saved_tbc_list;
@@ -3927,9 +3918,6 @@ impl VmExecutor {
                                         // 多返回值产出末尾也要恢复 (C 的 `ci->u2.nres`): 重新执行的 OP_RETURN 若是 MULTRET
                                         // (`table.pack(co())` 场景), 计数只能来自被中断帧当时的 L->top。
         state.mret_end = protection.saved_mret_end;
-        state.num_params = protection.saved_num_params;
-        state.is_vararg = protection.saved_is_vararg;
-        state.proto_flag = protection.saved_proto_flag;
         state.nextraargs = protection.saved_nextraargs;
         state.closure = protection.saved_closure;
         state.tbc_list = protection.saved_tbc_list;
@@ -4052,9 +4040,6 @@ impl VmExecutor {
         state.base = protection.saved_base;
         state.recompute_lua_frame_ceiling();
         state.pc = protection.saved_pc; // 指向 CALL pcall 指令之后
-        state.num_params = protection.saved_num_params;
-        state.is_vararg = protection.saved_is_vararg;
-        state.proto_flag = protection.saved_proto_flag;
         state.nextraargs = protection.saved_nextraargs;
         state.closure = protection.saved_closure;
         state.tbc_list = protection.saved_tbc_list;
@@ -4299,6 +4284,7 @@ impl VmExecutor {
         // perf: caller_proto 延迟计算 (同 op_call), 避免 hook 路径中 Rc::clone
         let hook_base = frame_base.unwrap_or(state.base);
 
+        let hook_proto_flag = state.cur_proto_flag();
         state.call_info.push(crate::state::CallInfoEntry::full(
             false,
             hook_closure,
@@ -4307,7 +4293,7 @@ impl VmExecutor {
             state.pc,
             Some("?"),
             "hook",
-            state.proto_flag,
+            hook_proto_flag,
             state.nextraargs,
         ));
 
@@ -7072,6 +7058,7 @@ impl VmExecutor {
         bf: crate::objects::BuiltinFn,
         values: Vec<TValue<'a>>,
     ) -> VmError<'a> {
+        let pf = state.cur_proto_flag();
         state.call_info.push(crate::state::CallInfoEntry::full(
             true,
             None,
@@ -7080,7 +7067,7 @@ impl VmExecutor {
             state.pc,
             Some(bf.name_str()),
             "function",
-            state.proto_flag,
+            pf,
             state.nextraargs,
         ));
         VmError::Yield(values)
@@ -7095,6 +7082,7 @@ impl VmExecutor {
         bf: crate::objects::BuiltinFn,
         e: VmError<'a>,
     ) -> VmError<'a> {
+        let pf = state.cur_proto_flag();
         state.call_info.push(crate::state::CallInfoEntry::full(
             true,
             None,
@@ -7103,7 +7091,7 @@ impl VmExecutor {
             state.pc,
             Some(bf.name_str()),
             "function",
-            state.proto_flag,
+            pf,
             state.nextraargs,
         ));
         e
@@ -7197,12 +7185,13 @@ impl VmExecutor {
         // .namewhat/name 与 error(msg, 2) 层级依赖它; 与旧 call_tm_res 一致)
         // perf: 调用者 func 槽恒为 `base - 1` (见 `LuaState::frame_top` 说明),
         // 直接算而不用 `cur_func()` (后者还要读保护栈判 barrier, 每次 ~14 条指令)。
+        let caller_proto_flag = state.cur_proto_flag();
         state.call_info.push(crate::state::CallInfoEntry::meta(
             state.base,
             state.base.saturating_sub(1),
             state.pc, // 调用方已同步为被中断指令
             tm,
-            state.proto_flag,
+            caller_proto_flag,
             state.nextraargs,
         ));
 
@@ -7210,7 +7199,6 @@ impl VmExecutor {
         let fsize = callee.proto.max_stack_size as usize;
         let proto_num_params = callee.proto.num_params;
         let nfixparams = proto_num_params as usize;
-        let proto_flag = callee.proto.flag;
         debug_assert!(!callee.proto.is_vararg(), "变参元方法走旧同步路径");
 
         // 压帧 — return_base=res / return_pc=被中断指令+1 / num_results=META 哨兵
@@ -7222,9 +7210,6 @@ impl VmExecutor {
             return_base: res as u32,
             return_pc: (state.pc + 1) as u32,
             num_results: META_NUM_RESULTS,
-            num_params: state.num_params,
-            is_vararg: state.is_vararg,
-            proto_flag: state.proto_flag,
             nextraargs: state.nextraargs,
             caller_closure: saved_closure,
             tbc_list: crate::objects::tbc_to_u32(state.tbc_list.take()),
@@ -7232,9 +7217,6 @@ impl VmExecutor {
 
         state.base = func_idx + 1;
         state.pc = 0;
-        state.num_params = proto_num_params;
-        state.is_vararg = false;
-        state.proto_flag = proto_flag;
         state.nextraargs = 0;
         state.tbc_list = None;
         state.hook_old_pc = 0;
@@ -7283,7 +7265,6 @@ impl VmExecutor {
         let proto_num_params = callee_closure.proto.num_params;
         let nfixparams = proto_num_params as usize;
         let proto_is_vararg_val = callee_closure.proto.is_vararg();
-        let proto_flag = callee_closure.proto.flag;
 
         // perf: caller_proto 不再在 op_call 中 Rc::clone, 改为 traceback/getinfo 时
         // 从 state.stack[entry.func] 延迟计算 (见 state::get_caller_proto_ref)
@@ -7314,9 +7295,6 @@ impl VmExecutor {
             return_base: a as u32,
             return_pc: (state.pc + 1) as u32,
             num_results: nresults,
-            num_params: state.num_params,
-            is_vararg: state.is_vararg,
-            proto_flag: state.proto_flag,
             nextraargs: state.nextraargs,
             caller_closure: saved_closure,
             tbc_list: crate::objects::tbc_to_u32(state.tbc_list.take()),
@@ -7331,9 +7309,6 @@ impl VmExecutor {
 
         state.base = a + 1;
         state.pc = 0;
-        state.num_params = proto_num_params;
-        state.is_vararg = proto_is_vararg_val;
-        state.proto_flag = proto_flag;
         state.nextraargs = 0;
         // state.closure 已通过 mem::replace 设置
         state.tbc_list = None;
@@ -7464,9 +7439,8 @@ impl VmExecutor {
                 let nfixparams = closure.proto.num_params as usize;
                 let proto_is_vararg = closure.proto.is_vararg();
 
-                // 提前提取 proto 和闭包引用，使后续可以 move closure（而非 clone）
+                // 提前提取闭包引用，使后续可以 move closure（而非 clone）
                 // perf: 消除 CallInfoEntry.closure 的 Box 堆分配
-                let proto = Rc::clone(&closure.proto);
                 // 注意：此处保持 clone 而非 move —— A/B 实测 clone 版基准快 ~0.35s
                 // （clone+drop 对可被 LLVM 消除；move 会延长栈槽生命周期妨碍其它优化）
                 let callee_closure = closure.clone();
@@ -7492,15 +7466,6 @@ impl VmExecutor {
                     return Err(VmError::RuntimeError(msg.to_string()));
                 }
 
-                // perf: 取完 proto 的 Copy 标量后立即 drop(proto) ——
-                // 下面的 `pad_frame_scratch` / `fast_resize_stack_nil` 是扩容点, 失败会
-                // raise (longjmp / panic 跳过本帧), 那时仍被持有的 Rc 克隆即泄漏。
-                // cur_proto 派生自 closure: 帧不存 code/constants/protos。
-                let callee_num_params = proto.num_params;
-                let callee_is_vararg = proto.is_vararg();
-                let callee_flag = proto.flag;
-                drop(proto);
-
                 state.call_stack.push(CallFrame {
                     // 被调帧身份 (func/top = C 的 ci->func.p / ci->top.p) + 调用者快照
                     func: a as u32,
@@ -7509,9 +7474,6 @@ impl VmExecutor {
                     return_base: a as u32,
                     return_pc: (state.pc + 1) as u32,
                     num_results: nresults,
-                    num_params: state.num_params,
-                    is_vararg: state.is_vararg,
-                    proto_flag: state.proto_flag,
                     nextraargs: state.nextraargs,
                     caller_closure: state.closure.clone(),
                     tbc_list: crate::objects::tbc_to_u32(state.tbc_list.take()),
@@ -7530,9 +7492,6 @@ impl VmExecutor {
                 state.closure = Some(callee_closure);
                 state.pad_frame_scratch();
                 state.pc = 0;
-                state.num_params = callee_num_params;
-                state.is_vararg = callee_is_vararg;
-                state.proto_flag = callee_flag;
                 state.nextraargs = 0;
                 state.tbc_list = None;
                 // 对应 C 的 luaD_hookcall: L->oldpc = 0
@@ -7612,6 +7571,7 @@ impl VmExecutor {
                 // name 直接从函数取，无需调用 get_func_name
                 let c_name = name;
                 let c_namewhat: &'static str = "function";
+                let caller_pf = state.cur_proto_flag();
                 state.call_info.push(crate::state::CallInfoEntry::full(
                     true,
                     None,
@@ -7620,7 +7580,7 @@ impl VmExecutor {
                     state.pc,
                     Some(c_name),
                     c_namewhat,
-                    state.proto_flag,
+                    caller_pf,
                     state.nextraargs,
                 ));
 
@@ -7662,7 +7622,7 @@ impl VmExecutor {
                         state.pc,
                         Some(c_name),
                         c_namewhat,
-                        state.proto_flag,
+                        state.cur_proto_flag(),
                         state.nextraargs,
                     ));
                     Self::call_hook(state, "return", -1, Some(a + 1), ftransfer, nres)?;
@@ -7804,7 +7764,7 @@ impl VmExecutor {
             state.pc,
             None,
             "",
-            state.proto_flag,
+            state.cur_proto_flag(),
             state.nextraargs,
         ));
 
@@ -8024,7 +7984,7 @@ impl VmExecutor {
                         state.pc,
                         Some(bf.name_str()),
                         "function",
-                        state.proto_flag,
+                        state.cur_proto_flag(),
                         state.nextraargs,
                     ));
                     return Err(VmError::Yield(values));
@@ -8039,7 +7999,7 @@ impl VmExecutor {
                         state.pc,
                         Some(bf.name_str()),
                         "function",
-                        state.proto_flag,
+                        state.cur_proto_flag(),
                         state.nextraargs,
                     ));
                     return Err(e);
@@ -8112,9 +8072,8 @@ impl VmExecutor {
                 // 本帧函数槽（被调函数下移到此处，复用当前帧的 ci）
                 let func_slot = state.cur_func();
                 let proto_is_vararg = closure.proto.is_vararg();
-                // 提前提取 proto 和闭包引用，使后续可以 move closure（而非 clone）
+                // 提前提取闭包引用，使后续可以 move closure（而非 clone）
                 // perf: 消除 CallInfoEntry.closure 的 Box 堆分配
-                let proto = Rc::clone(&closure.proto);
                 let callee_closure = closure.clone();
 
                 for i in 0..nargs_total {
@@ -8127,15 +8086,11 @@ impl VmExecutor {
 
                 // 尾调用复用当前帧: proto 视图派生自 closure（下方 state.closure 赋值），无需重载
                 state.pc = 0;
-                state.num_params = proto.num_params;
-                state.is_vararg = proto.is_vararg();
-                state.proto_flag = proto.flag;
                 state.nextraargs = 0;
                 // 关键: 将闭包的上值转移到 state，供 GETUPVAL/SETUPVAL 使用
-                // 安全: proto / closure 在此之后立即释放 —— 本臂尾部的 call hook 等
+                // 安全: closure 在此之后立即释放 —— 本臂尾部的 call hook 等
                 // 可能 raise 的路径不得再持有 Rc 克隆 (longjmp / panic 跳过本帧即泄漏)。
                 state.closure = Some(callee_closure);
-                drop(proto);
                 state.tbc_list = None;
 
                 // 对应 C 的 ci->callstatus |= CIST_TAIL
@@ -8270,7 +8225,7 @@ impl VmExecutor {
                     state.pc,
                     Some(c_name),
                     c_namewhat,
-                    state.proto_flag,
+                    state.cur_proto_flag(),
                     state.nextraargs,
                 ));
                 // 对应 C 的 luaG_tracecall -> luaD_hookcall: 触发 call hook
@@ -8305,7 +8260,7 @@ impl VmExecutor {
                         state.pc,
                         Some(c_name),
                         c_namewhat,
-                        state.proto_flag,
+                        state.cur_proto_flag(),
                         state.nextraargs,
                     ));
                     Self::call_hook(state, "return", -1, Some(a + 1), ftransfer, nres)?;
@@ -8458,9 +8413,6 @@ impl VmExecutor {
             state.base = frame.base as usize;
             state.pad_frame_scratch();
             state.pc = frame.return_pc as usize;
-            state.num_params = frame.num_params;
-            state.is_vararg = frame.is_vararg;
-            state.proto_flag = frame.proto_flag;
             state.nextraargs = frame.nextraargs;
             state.closure = frame.caller_closure;
             state.tbc_list = crate::objects::tbc_from_u32(frame.tbc_list);
@@ -8618,9 +8570,6 @@ impl VmExecutor {
             state.base = frame.base as usize;
             state.pad_frame_scratch();
             state.pc = frame.return_pc as usize;
-            state.num_params = frame.num_params;
-            state.is_vararg = frame.is_vararg;
-            state.proto_flag = frame.proto_flag;
             state.nextraargs = frame.nextraargs;
             state.closure = frame.caller_closure;
             state.tbc_list = crate::objects::tbc_from_u32(frame.tbc_list);
@@ -8769,9 +8718,6 @@ impl VmExecutor {
             state.base = frame.base as usize;
             state.pad_frame_scratch();
             state.pc = frame.return_pc as usize;
-            state.num_params = frame.num_params;
-            state.is_vararg = frame.is_vararg;
-            state.proto_flag = frame.proto_flag;
             state.nextraargs = frame.nextraargs;
             state.closure = frame.caller_closure;
             state.tbc_list = crate::objects::tbc_from_u32(frame.tbc_list);
@@ -9114,7 +9060,6 @@ impl VmExecutor {
                 // proto 视图派生自 closure（cur_proto），无需克隆 code/constants/protos
                 let proto_num_params = closure.proto.num_params;
                 let proto_is_vararg = closure.proto.is_vararg();
-                let proto_flag = closure.proto.flag;
                 let proto_max_stack = closure.proto.max_stack_size;
 
                 // perf: caller_proto 延迟计算 (同 op_call), 从 state.stack[entry.func] 获取
@@ -9134,9 +9079,6 @@ impl VmExecutor {
                     return_base: (ra + 3) as u32,
                     return_pc: (state.pc + 1) as u32,
                     num_results: nresults,
-                    num_params: state.num_params,
-                    is_vararg: state.is_vararg,
-                    proto_flag: state.proto_flag,
                     nextraargs: state.nextraargs,
                     caller_closure: state.closure.clone(),
                     tbc_list: crate::objects::tbc_to_u32(state.tbc_list.take()),
@@ -9152,9 +9094,6 @@ impl VmExecutor {
                 state.base = ra + 4;
                 state.pad_frame_scratch();
                 state.pc = 0;
-                state.num_params = proto_num_params;
-                state.is_vararg = proto_is_vararg;
-                state.proto_flag = proto_flag;
                 state.nextraargs = 0;
                 // 关键: 将闭包转移到 state，供 GETUPVAL/SETUPVAL 使用
                 state.closure = Some(closure.clone());
@@ -9204,7 +9143,7 @@ impl VmExecutor {
                     state.pc,
                     Some("for iterator"),
                     "for iterator",
-                    state.proto_flag,
+                    state.cur_proto_flag(),
                     state.nextraargs,
                 ));
                 let dispatch_result = func(state, ra + 3, nargs, nresults);
@@ -9668,14 +9607,14 @@ impl VmExecutor {
     ) -> Result<Next, VmError<'a>> {
         // 本帧函数槽经 cur_func 读（有 ci 记录时读 ci.func，入口帧按定义 = base - 1）
         let ci_func = state.cur_func();
-        let flag = state.proto_flag;
+        let flag = state.cur_proto().flag;
         // 编译器只为变参函数生成 VARARGPREP（对应 C 的 luaT_adjustvarargs 只处理
         // 变参 proto），非变参帧（手写/测试字节码）直接放行。
         if flag & (PF_VAHID | PF_VATAB) == 0 {
             return Ok(Next::Continue);
         }
 
-        let nfixparams = state.num_params as usize;
+        let nfixparams = state.cur_proto().num_params as usize;
         // 对应 C: totalargs = cast_int(L->top.p - ci->func.p) - 1
         // 用 state.top 而非 stack.len(): 本栈实现里 stack.len() 恒 = capacity
         // （物理已初始化区），逻辑上界只有 state.top 知道。
@@ -9785,7 +9724,7 @@ impl VmExecutor {
         if state.hook_mask & 1 != 0 {
             // LUA_MASKCALL
             // ftransfer=1 (参数从 func+1 开始), ntransfer=numparams
-            let nfixparams = state.num_params as i32;
+            let nfixparams = state.cur_proto().num_params as i32;
             let event = if state
                 .call_info
                 .last()

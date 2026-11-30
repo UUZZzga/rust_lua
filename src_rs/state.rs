@@ -85,9 +85,8 @@ pub struct PcallProtection<'a> {
     /// pcall continuation 恢复帧时必须一并恢复, 否则后续的 MULTRET `OP_RETURN` 会按
     /// 别的帧残留的末尾计数 (实测 locals.lua 的 `table.pack(co())` 得到 256 个值)。
     pub saved_mret_end: usize,
-    pub saved_num_params: u8,
-    pub saved_is_vararg: bool,
-    pub saved_proto_flag: u8,
+    /// `num_params`/`is_vararg`/`proto_flag` 不再快照 —— 三者恒由 `saved_closure.proto`
+    /// 派生（`LuaState::cur_proto`），恢复闭包即恢复视图。
     pub saved_nextraargs: i32,
     pub saved_closure: Option<MyRc<LClosure<'a>, SlotAlloc>>,
     pub saved_tbc_list: Option<usize>,
@@ -194,10 +193,9 @@ pub struct LuaState<'a> {
     pub lua_frame_ceiling: usize,
     pub base: usize,
     pub pc: usize,
-    pub num_params: u8,
-    pub is_vararg: bool,
-    /// 当前执行函数原型的 flag（PF_VAHID / PF_VATAB / PF_FIXED）
-    pub proto_flag: u8,
+    /// 当前执行原型的标量视图（`num_params` / `is_vararg` / `flag`）一律经
+    /// [`LuaState::cur_proto`] 从 `closure.proto` 派生，不再独立存储 ——
+    /// 帧 push/pop 免去这三项的状态搬运（C 的 ci 也只有指针）。
     /// PF_VAHID 模式下隐藏变参的数量（对应 C 的 ci->u.l.nextraargs）
     pub nextraargs: i32,
     /// 当前执行闭包（对应 C 的 `cl = ci_func(ci)` 指针；`None` 表示无闭包上下文）。
@@ -405,6 +403,13 @@ impl<'a> LuaState<'a> {
         }
     }
 
+    /// 当前帧 proto 的 flag（PF_VAHID / PF_VATAB / PF_FIXED）—— 原 `proto_flag`
+    /// 字段的派生替代（供 CallInfoEntry 的调用者快照使用）。
+    #[inline(always)]
+    pub fn cur_proto_flag(&self) -> u8 {
+        self.cur_proto().flag
+    }
+
     /// 协程/新线程的执行态骨架（对应 C 中为新线程分配的 `lua_State`）：
     /// 独立字段全默认，不持有共享块；`l_g` 由调用方 `bind_g` 绑定。
     pub fn empty_thread() -> Self {
@@ -415,9 +420,6 @@ impl<'a> LuaState<'a> {
             lua_frame_ceiling: 0,
             base: 0,
             pc: 0,
-            num_params: 0,
-            is_vararg: false,
-            proto_flag: 0,
             nextraargs: 0,
             closure: None,
             open_upvals: Vec::new(),
@@ -1757,7 +1759,6 @@ impl<'a> LuaState<'a> {
                 let nargs_actual = self.top.saturating_sub(func_idx + 1);
                 let nfixparams = closure.proto.num_params as usize;
                 let proto_is_vararg = closure.proto.is_vararg();
-                let proto_flag = closure.proto.flag;
 
                 // perf: 不再 Rc::clone(proto) —— 入口只需 num_params/is_vararg/flag
                 // 三个标量与一个裸指针比较; 元方法热路径上每次省 1 次 Rc inc/dec。
@@ -1766,9 +1767,6 @@ impl<'a> LuaState<'a> {
 
                 let saved_base = self.base;
                 let saved_pc = self.pc;
-                let saved_num_params = self.num_params;
-                let saved_is_vararg = self.is_vararg;
-                let saved_proto_flag = self.proto_flag;
                 let saved_nextraargs = self.nextraargs;
                 let saved_closure = self.closure.take();
                 let saved_tbc_list = self.tbc_list.take();
@@ -1821,7 +1819,7 @@ impl<'a> LuaState<'a> {
                         caller_pc,
                         None,
                         "",
-                        self.proto_flag,
+                        self.cur_proto_flag(),
                         self.nextraargs,
                     ));
                 }
@@ -1829,9 +1827,6 @@ impl<'a> LuaState<'a> {
                 self.base = func_idx + 1;
                 self.pad_frame_scratch();
                 self.pc = 0;
-                self.num_params = nfixparams as u8;
-                self.is_vararg = proto_is_vararg;
-                self.proto_flag = proto_flag;
                 self.nextraargs = 0;
                 // 关键: 将闭包转移到 state，供 GETUPVAL/SETUPVAL 使用
                 self.closure = Some(callee_closure);
@@ -1880,9 +1875,6 @@ impl<'a> LuaState<'a> {
                             saved_base: 0,
                             saved_pc: 0,
                             saved_mret_end: 0,
-                            saved_num_params: 0,
-                            saved_is_vararg: false,
-                            saved_proto_flag: 0,
                             saved_nextraargs: 0,
                             saved_closure: None,
                             saved_tbc_list: None,
@@ -1920,9 +1912,6 @@ impl<'a> LuaState<'a> {
                             saved_base: 0,
                             saved_pc: 0,
                             saved_mret_end: 0,
-                            saved_num_params: 0,
-                            saved_is_vararg: false,
-                            saved_proto_flag: 0,
                             saved_nextraargs: 0,
                             saved_closure: None,
                             saved_tbc_list: None,
@@ -2113,9 +2102,6 @@ impl<'a> LuaState<'a> {
                         } else {
                             saved_pc + 1
                         };
-                        top.saved_num_params = saved_num_params;
-                        top.saved_is_vararg = saved_is_vararg;
-                        top.saved_proto_flag = saved_proto_flag;
                         top.saved_nextraargs = saved_nextraargs;
                         top.saved_closure = saved_closure.clone();
                         top.saved_tbc_list = saved_tbc_list;
@@ -2240,9 +2226,6 @@ impl<'a> LuaState<'a> {
                         let top = &mut self.pcall_protection_stack[idx];
                         top.saved_base = saved_base;
                         top.saved_pc = saved_pc + 1;
-                        top.saved_num_params = saved_num_params;
-                        top.saved_is_vararg = saved_is_vararg;
-                        top.saved_proto_flag = saved_proto_flag;
                         top.saved_nextraargs = saved_nextraargs;
                         top.saved_closure = saved_closure.clone();
                         top.saved_tbc_list = saved_tbc_list;
@@ -2259,9 +2242,6 @@ impl<'a> LuaState<'a> {
                 if !is_yield && !is_close_yield {
                     self.base = saved_base;
                     self.pc = saved_pc;
-                    self.num_params = saved_num_params;
-                    self.is_vararg = saved_is_vararg;
-                    self.proto_flag = saved_proto_flag;
                     self.nextraargs = saved_nextraargs;
                     self.closure = saved_closure;
                     self.tbc_list = saved_tbc_list;
@@ -2468,7 +2448,7 @@ impl<'a> LuaState<'a> {
             0,
             None,
             "",
-            self.proto_flag,
+            self.cur_proto_flag(),
             self.nextraargs,
         ));
 
@@ -2623,7 +2603,7 @@ impl<'a> LuaState<'a> {
             0,
             Some(name),
             "function",
-            self.proto_flag,
+            self.cur_proto_flag(),
             self.nextraargs,
         ));
 
@@ -2663,9 +2643,6 @@ impl<'a> LuaState<'a> {
                     top.saved_base = self.base;
                     // is_close_continuation: saved_pc 不 +1，保留指向 OP_RETURN/OP_CLOSE
                     top.saved_pc = self.pc;
-                    top.saved_num_params = self.num_params;
-                    top.saved_is_vararg = self.is_vararg;
-                    top.saved_proto_flag = self.proto_flag;
                     top.saved_nextraargs = self.nextraargs;
                     top.saved_closure = self.closure.clone();
                     top.saved_tbc_list = self.tbc_list;
@@ -3515,9 +3492,11 @@ impl<'a> CallInfoEntry<'a> {
     #[inline]
     pub fn proto_flag(&self, call_stack: &[crate::objects::CallFrame<'a>]) -> u8 {
         match self {
+            // 帧不再保存调用者快照: 由 caller_closure.proto 派生
             Self::Lua { frame_idx, .. } => call_stack
                 .get(*frame_idx as usize)
-                .map_or(0, |f| f.proto_flag),
+                .and_then(|f| f.caller_closure.as_ref())
+                .map_or(0, |c| c.proto.flag),
             Self::Meta { proto_flag, .. } => *proto_flag,
             Self::Full(f) => f.proto_flag,
         }
@@ -3594,7 +3573,7 @@ impl<'a> CallInfoEntry<'a> {
 /// - `base` = `frame.base`（调用者基址）
 /// - `func` = `frame.base - 1`（调用者函数槽）
 /// - `saved_pc` = `frame.return_pc - 1`（CALL 指令偏移）
-/// - `proto_flag` / `nextraargs` = `frame` 同名字段（调用者的）
+/// - `proto_flag` = `frame.caller_closure.proto.flag`（调用者的）/ `nextraargs` = `frame` 同名字段
 /// - `closure` = `stack[frame.func]`（被调闭包；尾调用复用帧后为尾调闭包）
 /// - `is_c` = false，`name` = None，`namewhat` = ""
 pub fn materialize_entry_slices<'a>(
@@ -3642,7 +3621,7 @@ pub fn materialize_entry_slices<'a>(
                 saved_pc: (f.return_pc as usize).saturating_sub(1),
                 name: None,
                 namewhat: "",
-                proto_flag: f.proto_flag,
+                proto_flag: f.caller_closure.as_ref().map_or(0, |c| c.proto.flag),
                 nextraargs: f.nextraargs,
             },
             // 防御: 帧索引失效（条目与帧生命周期失配，不应发生）——返回空条目
@@ -3992,9 +3971,6 @@ impl<'a> LuaState<'a> {
         s.top = top;
         s.base = base;
         s.pc = 0;
-        s.num_params = proto.num_params;
-        s.is_vararg = proto.is_vararg();
-        s.proto_flag = proto.flag;
         s.owner = Some(owner);
         s.bind_exec();
         Ok(s)
