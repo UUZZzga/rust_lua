@@ -3329,7 +3329,7 @@ impl VmExecutor {
             func + 3
         };
         #[cfg(feature = "fast_unsafe")]
-        state.clear_nontrivial_range(func, hi);
+        state.clear_meta_slots(func, hi);
         #[cfg(not(feature = "fast_unsafe"))]
         {
             let _ = hi;
@@ -4888,6 +4888,34 @@ impl VmExecutor {
         let b = Self::rb(base, inst);
         let c = Self::rc(base, inst);
         let table_val = Self::read_stack_state(state, b).clone();
+        // perf: 单步特化 —— 原始读已确定未命中且操作数是 Table 时, 直接把 __index
+        // 元方法查出来: 可调用者走 call_meta_push, 省掉 table_get_impl 的
+        // `Option<TValue>` 搬运 (take/放回 16B 往返) 与第二次 table clone
+        // (owned 值直接 move 进元方法帧槽)。__index 为表/非可调用值等链式场景
+        // 仍回落到通用路径 (那里会重查一次, 但属冷门分支)。
+        let index_fn = match &table_val {
+            TValue::Table(t) => t.get_tm_lookup(&state.tmnames[TagMethod::Index as usize]),
+            _ => None,
+        };
+        if let Some(f) = index_fn {
+            if matches!(
+                f,
+                TValue::LClosure(_)
+                    | TValue::LCFn(_)
+                    | TValue::CClosure(_)
+                    | TValue::BuiltinFn(_)
+                    | TValue::RustClosure(_)
+                    | TValue::LightUserData(_)
+            ) {
+                let key = Self::read_stack_state(state, c).clone();
+                return match Self::call_meta_push(state, f, table_val, key, a, TagMethod::Index)? {
+                    // 元方法帧已压: 结果由帧返回写入 a (return_base=a)
+                    TmCall::Pushed => Ok(Next::Reload),
+                    // 旧同步路径: call_tm_res 已把结果写进 a 槽, 无需再搬运
+                    TmCall::Done => Ok(Next::Continue),
+                };
+            }
+        }
         let key = Self::read_stack_state(state, c).clone();
         match Self::table_get_missed_dest(
             state,
@@ -7104,8 +7132,15 @@ impl VmExecutor {
             };
             return Err(VmError::RuntimeError(msg.to_string()));
         }
-        // 压栈前抬高 live top 到帧上界 (对应 C 的 Protect; 与旧 call_tm_res 一致)
-        state.savestate();
+        // 压栈前抬高 live top 到帧上界 (对应 C 的 Protect; 与旧 call_tm_res 一致)。
+        // perf: 解释器热路径上 top 恒 ≥ 帧上界 (execute_loop 的边界不变量: 每次帧切换
+        // 由 enter_frame_sync / sync_live_top 只升不降地抬到 max(mret_end, ceiling)),
+        // 故这里只需一次字段比较; 完整 savestate (frame_top 推导 + scratch 预填) 只在
+        // 冷路径 (C API / 直接调用 try_bin_tm) 触发。压入的三槽由下方
+        // fast_resize_stack_nil 就地初始化, 不依赖 savestate 的 EXTRA_STACK 预填。
+        if state.top < state.lua_frame_ceiling {
+            state.savestate();
+        }
         let func_idx = state.top;
         // 三个槽一次就位: 先确保物理长度覆盖 [func_idx, func_idx+3), 再直写 +
         // 单次 top 更新 —— 省掉 3 次 push_value 的逐次长度检查与 top 递增。
