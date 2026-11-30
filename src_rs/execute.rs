@@ -79,6 +79,11 @@ enum Next {
     /// 的第 0 条指令；交还主循环（`continue 'outer`）整轮重载后执行元方法体。
     /// 被中断指令的完成由帧的 return_pc/return_base 在标准 poscall 中自然完成。
     Reload,
+    /// 同 [`Next::Reload`]，但压帧方 (`call_meta_push`) 已完成帧同步：`top` 与
+    /// `lua_frame_ceiling` 都已落在新帧上界，且新帧必为**定参**闭包（首指令不可能
+    /// 是 VARARGPREP）。循环头据此跳过 `next_is_varargprep_at!` 与
+    /// `enter_frame_sync` 的整轮上界推导，只补 `mret_end` 的保守抬升。
+    ReloadSynced,
 }
 
 /// 表读结果 — [`VmExecutor::table_get_impl`] 的控制流协议。
@@ -1196,6 +1201,9 @@ impl VmExecutor {
         });
         #[cfg(not(debug_assertions))]
         let trace_level = 0;
+        // [`Next::ReloadSynced`] 的一次性标志: 元方法压帧方已完成帧同步, 循环头
+        // 跳过 varargprep 判定与 enter_frame_sync 的上界推导 (见循环头)。
+        let mut meta_synced = false;
         'outer: loop {
             // perf: 中断检查 — 不再按指令摊销。信号中断 (SIGINT → laction 设置
             // INTERRUPTED) 的观测点移至所有向后跳转处 (JMP 回跳 / FORLOOP 继续 /
@@ -1396,7 +1404,16 @@ impl VmExecutor {
             // 上界 / GC 根范围 / hook 帧起点)。例外: 入口指令是 `VARARGPREP` 时保持帧入口压好的
             // 「实参末尾」(见其处理器)。
             // perf: 两个步骤融合为一次帧上界推导 (每次帧切换省一次 call_stack 顶访问)。
-            if next_is_varargprep_at!(pc) {
+            if meta_synced {
+                // 元方法压帧路径: call_meta_push 已把 top / lua_frame_ceiling 设为
+                // 新帧上界, 且新帧必为定参闭包 (首指令不可能是 VARARGPREP) ——
+                // 整轮推导纯属重复。只补 mret_end 的保守抬升 (通常 ≤ 上界, 一次
+                // 比较即过; 保留它是为了不丢失「产出末尾高于帧上界」时的 GC 根覆盖)。
+                meta_synced = false;
+                if state.top < state.mret_end {
+                    state.top = state.mret_end;
+                }
+            } else if next_is_varargprep_at!(pc) {
                 state.recompute_lua_frame_ceiling();
             } else {
                 state.enter_frame_sync();
@@ -1414,14 +1431,21 @@ impl VmExecutor {
                     // (reload_istream! 的唯一调用点后必然重入 outer 循环), 此处不再重复计算。
                     #[cfg(feature = "fast_unsafe")]
                     {
-                        code_base = $st.cur_proto().code.as_ptr();
-                        code_len = $st.cur_proto().code.len();
+                        // perf: 一次解引用 state.closure 派生 code/constants/upvals
+                        // 三组指针 —— 原写法 4 次 cur_proto()/closure_upvals() 每次
+                        // 都要过一遍 Option 判别与 Rc→Proto 链 (帧切换热路径)。
+                        let (proto, upvals) = match $st.closure.as_ref() {
+                            Some(cl) => (&cl.proto, &cl.upvals),
+                            None => (&$st.fallback_proto, &$st.empty_upvals),
+                        };
+                        code_base = proto.code.as_ptr();
+                        code_len = proto.code.len();
+                        constants_ptr = proto.constants.as_ptr();
+                        constants_len = proto.constants.len();
+                        // 当前闭包已随帧切换 — 重载上值表指针 (对应 C 的 cl = ci_func(ci))
+                        cl_upvals = upvals.as_ptr();
                         // pc_ptr 同步到新指令流 (对应 C 的 pc = ci->u.l.savedpc)
                         pc_ptr = unsafe { code_base.add($st.pc) };
-                        // 当前闭包已随帧切换 — 重载上值表指针 (对应 C 的 cl = ci_func(ci))
-                        cl_upvals = $st.closure_upvals().as_ptr();
-                        constants_ptr = $st.cur_proto().constants.as_ptr();
-                        constants_len = $st.cur_proto().constants.len();
                     }
                     #[cfg(not(feature = "fast_unsafe"))]
                     {
@@ -2259,6 +2283,11 @@ impl VmExecutor {
                 match next {
                     Next::Continue => {}
                     Next::Reload => continue 'outer,
+                    // 元方法压帧: 帧同步已由 call_meta_push 完成, 循环头跳过重复推导
+                    Next::ReloadSynced => {
+                        meta_synced = true;
+                        continue 'outer;
+                    }
                     Next::Skip => {
                         set_pc!(next_pc!() + 1);
                         trap = state.hook_mask;
@@ -4830,7 +4859,7 @@ impl VmExecutor {
             }
             // LClosure __index 帧已压: 结果由帧返回写入 a (return_base=a),
             // state.pc 已指向元方法帧第 0 条指令
-            GetOutcome::Pushed => Ok(Next::Reload),
+            GetOutcome::Pushed => Ok(Next::ReloadSynced),
         }
     }
 
@@ -4854,26 +4883,22 @@ impl VmExecutor {
         // perf 快速路径: 原始读 (命中即返回, 有无元表皆可) 直接用 get_and_metatable,
         // 跳过 table_get 包装层
         // + table_val/key 两次 clone。直接用栈索引访问避免 read_stack 借用冲突。
-        let fast_result: Option<Option<TValue>> = {
-            if let TValue::Table(t) = table_val {
-                let (val, has_mt) = t.get_and_metatable(key);
-                // perf: 原始读命中 → __index 不参与, 有元表也直接返回 (同 op_getfield)
-                if !has_mt || val.is_some() {
-                    Some(val)
-                } else {
-                    None
-                }
-            } else {
-                None
+        if let TValue::Table(t) = table_val {
+            let (val, has_mt) = t.get_and_metatable(key);
+            // perf: 原始读命中 → __index 不参与, 有元表也直接返回 (同 op_getfield)。
+            // 直接在本层分流, 不再把结果包成 `Option<Option<TValue>>` 中转到调用方
+            // (旧写法要多一次 Option 包装/解包与 unwrap_or 的 Nil 构造)。
+            if has_mt && val.is_none() {
+                return Ok(false);
             }
-        };
-        match fast_result {
-            Some(get_result) => {
-                let val = get_result.unwrap_or(TValue::Nil(NilKind::Strict));
-                Self::write_stack(drop_queue, stack, a, val);
-                Ok(true)
-            }
-            None => Ok(false),
+            let val = match val {
+                Some(v) => v,
+                None => TValue::Nil(NilKind::Strict),
+            };
+            Self::write_stack(drop_queue, stack, a, val);
+            Ok(true)
+        } else {
+            Ok(false)
         }
     }
 
@@ -4910,7 +4935,7 @@ impl VmExecutor {
                 let key = Self::read_stack_state(state, c).clone();
                 return match Self::call_meta_push(state, f, table_val, key, a, TagMethod::Index)? {
                     // 元方法帧已压: 结果由帧返回写入 a (return_base=a)
-                    TmCall::Pushed => Ok(Next::Reload),
+                    TmCall::Pushed => Ok(Next::ReloadSynced),
                     // 旧同步路径: call_tm_res 已把结果写进 a 槽, 无需再搬运
                     TmCall::Done => Ok(Next::Continue),
                 };
@@ -4930,7 +4955,7 @@ impl VmExecutor {
             }
             // LClosure __index 帧已压: 结果由帧返回写入 a (return_base=a),
             // state.pc 已指向元方法帧第 0 条指令
-            GetOutcome::Pushed => Ok(Next::Reload),
+            GetOutcome::Pushed => Ok(Next::ReloadSynced),
         }
     }
 
@@ -4997,7 +5022,7 @@ impl VmExecutor {
             }
             // LClosure __index 帧已压: 结果由帧返回写入 a (return_base=a),
             // state.pc 已指向元方法帧第 0 条指令
-            GetOutcome::Pushed => Ok(Next::Reload),
+            GetOutcome::Pushed => Ok(Next::ReloadSynced),
         }
     }
 
@@ -5130,7 +5155,7 @@ impl VmExecutor {
             }
             // LClosure __index 帧已压: 结果由帧返回写入 a (return_base=a),
             // state.pc 已指向元方法帧第 0 条指令
-            GetOutcome::Pushed => Ok(Next::Reload),
+            GetOutcome::Pushed => Ok(Next::ReloadSynced),
         }
     }
 
@@ -6069,7 +6094,7 @@ impl VmExecutor {
                 // LClosure 元方法帧已压: 结果由帧返回写入 RA(pi) (return_base=result),
                 // state.pc 已指向元方法帧第 0 条; 本指令 (MMBIN) 由帧的
                 // return_pc (= 本指令 + 1) 在 poscall 中自然跳过
-                TmCall::Pushed => return Ok(Next::Reload),
+                TmCall::Pushed => return Ok(Next::ReloadSynced),
                 TmCall::Done => {}
             }
         } else {
@@ -6107,7 +6132,7 @@ impl VmExecutor {
                 Some(opcodes::getarg_a(inst) as usize),
             )? {
                 // LClosure 元方法帧已压 — 见 op_mmbin 注释
-                TmCall::Pushed => return Ok(Next::Reload),
+                TmCall::Pushed => return Ok(Next::ReloadSynced),
                 TmCall::Done => {}
             }
         }
@@ -6145,7 +6170,7 @@ impl VmExecutor {
                 None,
             )? {
                 // LClosure 元方法帧已压 — 见 op_mmbin 注释
-                TmCall::Pushed => return Ok(Next::Reload),
+                TmCall::Pushed => return Ok(Next::ReloadSynced),
                 TmCall::Done => {}
             }
         }
