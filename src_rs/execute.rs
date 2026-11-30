@@ -1390,15 +1390,16 @@ impl VmExecutor {
             }
 
             // 进入 VM 时刷新最内层 Lua 帧上界 (覆盖所有进入路径: CLI docall / capi lua_call /
-            // 协程 resume / 元方法 pcall; C 帧保持原值)
-            state.recompute_lua_frame_ceiling();
-
-            // 进入 VM 时把 live top 抬回指令边界上界: 恢复点 (pcall / 协程 resume / 元方法
-            // continuation) 进入时 top 可能停在上次产出末尾, 而进入后的第一条指令要求
-            // 「边界 top ≥ 帧上界」(寄存器读上界 / GC 根范围 / hook 帧起点)。
-            // 例外: 入口指令是 `VARARGPREP` 时保持帧入口压好的「实参末尾」(见其处理器)。
-            if !next_is_varargprep_at!(pc) {
-                state.sync_live_top();
+            // 协程 resume / 元方法 pcall; C 帧保持原值), 并（非 VARARGPREP 入口时）把 live top
+            // 抬回指令边界上界: 恢复点 (pcall / 协程 resume / 元方法 continuation) 进入时 top
+            // 可能停在上次产出末尾, 而进入后的第一条指令要求「边界 top ≥ 帧上界」(寄存器读
+            // 上界 / GC 根范围 / hook 帧起点)。例外: 入口指令是 `VARARGPREP` 时保持帧入口压好的
+            // 「实参末尾」(见其处理器)。
+            // perf: 两个步骤融合为一次帧上界推导 (每次帧切换省一次 call_stack 顶访问)。
+            if next_is_varargprep_at!(pc) {
+                state.recompute_lua_frame_ceiling();
+            } else {
+                state.enter_frame_sync();
             }
             // 入口抬升后刷新 top 缓存 (base/栈基址未变; VARARGPREP 入口例外:
             // top 是实参末尾, 缓存值与之逐位一致, 该指令收尾处再刷新)
@@ -3314,12 +3315,26 @@ impl VmExecutor {
     /// 元方法直调帧返回时的栈清算 —— 语义等价 `smart_clear_stack(state, func)`,
     /// 但 slot `func` 恒为本帧被调闭包 (LClosure, 非 trivial), 故省掉
     /// `range_all_trivial` 预扫描 (元方法热路径每次返回都要跑一次)。
+    ///
+    /// 清算上界必须覆盖 `call_meta_push` 压入的三个槽 `[func, func+3)` (f/p1/p2),
+    /// 而不是只到被调帧的 `state.top`: 元方法闭包的 `max_stack_size` 可能小于 3
+    /// (如 `__add = function() return 1 end` 只有 0 参 + 常量返回), 此时 `p2` 槽
+    /// 位于被调帧顶之上, 只按 top 清算会残留其 Rc 引用 (下一帧的 scratch 裸写
+    /// 依赖这里把它清成 trivially-droppable)。
     #[inline]
     fn clear_meta_frame<'a>(state: &mut LuaState<'a>, func: usize, return_base: usize) {
+        let hi = if state.top > func + 3 {
+            state.top
+        } else {
+            func + 3
+        };
         #[cfg(feature = "fast_unsafe")]
-        state.clear_nontrivial_range(func, state.top);
+        state.clear_nontrivial_range(func, hi);
         #[cfg(not(feature = "fast_unsafe"))]
-        state.truncate_live(func);
+        {
+            let _ = hi;
+            state.truncate_live(func);
+        }
         // 结果末尾 = return_base + 1 (元方法恒 1 个结果, 对应 C 的 L->top)
         state.set_mret_end(return_base + 1);
         state.top = state.frame_top();
@@ -3372,6 +3387,22 @@ impl VmExecutor {
                 }
                 stack.set_len(new_len);
             }
+        }
+    }
+
+    /// scratch 槽覆盖写 —— 旧内容为 trivially-droppable (Nil/Boolean/Integer/Float)
+    /// 时直接 `ptr::write` 跳过 drop_glue 分派; 否则按赋值语义先 drop 旧引用再写入。
+    /// 语义与 `*slot = val` 完全一致, 只去掉常见情形的一次 drop 分派。
+    #[inline(always)]
+    unsafe fn write_scratch_slot<'a>(slot: *mut TValue<'a>, val: TValue<'a>) {
+        if matches!(
+            &*slot,
+            TValue::Nil(_) | TValue::Boolean(_) | TValue::Integer(_) | TValue::Float(_)
+        ) {
+            slot.write(val);
+        } else {
+            std::ptr::drop_in_place(slot);
+            slot.write(val);
         }
     }
 
@@ -7081,9 +7112,25 @@ impl VmExecutor {
         if state.stack.len() < func_idx + 3 {
             Self::fast_resize_stack_nil(state, func_idx + 3);
         }
-        state.stack[func_idx] = f;
-        state.stack[func_idx + 1] = p1;
-        state.stack[func_idx + 2] = p2;
+        // 三槽覆盖写: 旧内容为 trivially-droppable (scratch Nil) 时直接 ptr::write
+        // 跳过 drop_glue; 若旧值仍是 live 引用 (见 clear_meta_frame 的清算边界说明:
+        // 被调帧 max_stack_size < 3 时 p2 槽可能残留), 退回赋值语义释放, 语义与
+        // `stack[i] = v` 完全一致。
+        unsafe {
+            let p = state.stack.as_mut_ptr().add(func_idx);
+            // 不变量 (调试期校验): 上一帧返回时 `clear_meta_frame` 已把这三个槽清算成
+            // trivial scratch; 万一被破坏, `write_scratch_slot` 会兜底 drop (不泄漏)。
+            debug_assert!(
+                state.stack[func_idx..func_idx + 3].iter().all(|v| matches!(
+                    v,
+                    TValue::Nil(_) | TValue::Boolean(_) | TValue::Integer(_) | TValue::Float(_)
+                )),
+                "call_meta_push: 元方法三槽残留非 trivial 值"
+            );
+            Self::write_scratch_slot(p, f);
+            Self::write_scratch_slot(p.add(1), p1);
+            Self::write_scratch_slot(p.add(2), p2);
+        }
         state.top = func_idx + 3;
 
         // CallInfo Meta 条目必须在调用**前**压栈 (元方法体内 debug.getinfo(1)

@@ -985,6 +985,38 @@ impl<'a> LuaState<'a> {
         }
     }
 
+    /// [`Self::recompute_lua_frame_ceiling`] + [`Self::sync_live_top`] 的融合版 ——
+    /// `execute_loop` 入口 (每次帧切换) 专用: 只做一次 `call_stack.last()` 访问与
+    /// 一次帧上界推导, 省掉两次热路径调用的重复。
+    #[inline(always)]
+    pub fn enter_frame_sync(&mut self) {
+        let base = self.base;
+        if base != 0 {
+            let func = base - 1;
+            let mut hit = false;
+            if let Some(ci) = self.call_stack.last() {
+                if ci.func as usize == func && ci.top != 0 {
+                    self.lua_frame_ceiling = ci.top as usize;
+                    hit = true;
+                }
+            }
+            if !hit {
+                if let Some(TValue::LClosure(c)) = self.stack.get(func) {
+                    self.lua_frame_ceiling = func + 1 + c.proto.max_stack_size as usize;
+                }
+            }
+        }
+        let ceil = self.lua_frame_ceiling;
+        let bound = if self.mret_end > ceil {
+            self.mret_end
+        } else {
+            ceil
+        };
+        if self.top < bound {
+            self.top = bound;
+        }
+    }
+
     /// 对应 C 的 `savestate(L, ci)` / `Protect`: 把 live top 抬到当前帧的栈上界
     /// [`Self::frame_top`] (= `ci->top.p`, **精确值而非保守上界**)。
     ///
