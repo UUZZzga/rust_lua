@@ -242,7 +242,8 @@ impl<'a> Table<'a> {
         {
             let guard = self.data.borrow();
             let mt = guard.metatable.as_ref().map(|b| &**b)?;
-            Self::scan_tm(mt, key)
+            let x = Self::scan_tm(&*mt.data.borrow(), key);
+            x
         }
     }
 
