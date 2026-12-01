@@ -1,4 +1,4 @@
-//! 垃圾回收器 (Lua 5.5 GC → Rust 惯用重写)
+﻿//! 垃圾回收器 (Lua 5.5 GC → Rust 惯用重写)
 //!
 //! 对应 C 源码: lgc.h + lgc.cpp + lstate.cpp 中的 GC 相关部分
 //!
@@ -2245,7 +2245,7 @@ impl<'a> LuaState<'a> {
                     }
                 }
                 if let Some(ref mt) = data.metatable {
-                    let tv = TValue::Table((**mt).clone());
+                    let tv = TValue::Table(mt.clone());
                     self.push_mark(gc, &tv, worklist);
                     drop(tv);
                 }

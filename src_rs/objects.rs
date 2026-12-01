@@ -1,4 +1,4 @@
-//! Lua 对象和值类型表示 (纯 Rust 重写)
+﻿//! Lua 对象和值类型表示 (纯 Rust 重写)
 //!
 //! 对应 C 源码: lobject.h + lobject.cpp
 //!
@@ -1174,8 +1174,12 @@ pub struct TableData<'a> {
     /// eq 直接比较条目内 key 克隆，单跳定位（同 C Lua Node main position）。
     /// Option<Box<…>> 使空表不浪费结构体内存；Box 与表内缓冲区均经 MemState allocator。
     pub key_to_bucket: Option<TableKeyBox<'a>>,
-    /// 元表
-    pub metatable: Option<Box<Table<'a>>>,
+    /// 元表 — 直接存 `Table` 句柄 (§8B, Option 走 NonNull 空指针 niche)。
+    /// perf: 不再用 `Box<Table>` 多套一层堆分配 —— 元方法查找
+    /// (`get_tm_lookup` / `scan_tm`) 每轮要连续走 2M+ 次
+    /// `TableData → metatable → 元表 TableData` 的指针链, Box 多出的一次
+    /// 取指/取数正是 scan_tm 27.6% uarch 停顿的一部分。
+    pub metatable: Option<Table<'a>>,
 }
 
 impl<'a> TableData<'a> {
@@ -1273,7 +1277,7 @@ impl<'a> Drop for TableData<'a> {
             }
         }
         if let Some(mt) = self.metatable.take() {
-            pending.push(*mt);
+            pending.push(mt);
         }
 
         // 迭代释放独占引用的 Table，避免递归 Drop
@@ -1294,7 +1298,7 @@ impl<'a> Drop for TableData<'a> {
                     }
                 }
                 if let Some(mt) = td.metatable.take() {
-                    pending.push(*mt);
+                    pending.push(mt);
                 }
             }
             // 共享引用：上面未清空，strong 减计数后由其他持有者负责释放

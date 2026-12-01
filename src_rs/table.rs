@@ -208,7 +208,7 @@ impl<'a> Table<'a> {
 
     /// 获取元表的共享引用（克隆 Table，仅增加 Rc 引用计数，开销极小）。
     pub fn get_metatable(&self) -> Option<Table<'a>> {
-        self.data.borrow().metatable.as_ref().map(|b| (**b).clone())
+        self.data.borrow().metatable.clone()
     }
 
     /// 按元方法名直查元表 — 返回 owned 值（供 `get_tm_by_obj` 热路径使用）。
@@ -241,7 +241,7 @@ impl<'a> Table<'a> {
         #[cfg(not(feature = "fast_unsafe"))]
         {
             let guard = self.data.borrow();
-            let mt = guard.metatable.as_ref().map(|b| &**b)?;
+            let mt = guard.metatable.as_ref()?;
             let x = Self::scan_tm(&*mt.data.borrow(), key);
             x
         }
@@ -279,7 +279,7 @@ impl<'a> Table<'a> {
 
     /// 设置元表。
     pub fn set_metatable(&self, mt: Option<Table<'a>>) {
-        self.data.borrow_mut().metatable = mt.map(Box::new);
+        self.data.borrow_mut().metatable = mt;
     }
 
     /// 是否有元表。
