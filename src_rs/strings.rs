@@ -1025,6 +1025,21 @@ pub fn new_long_bytes<'a>(alloc: SlotAlloc, bytes: Vec<u8>) -> TValue<'a> {
     ))
 }
 
+/// 从字节切片构造长字符串 (内容拷入, 源缓冲可继续复用)。
+///
+/// 供 concat 的 scratch 缓冲路径使用: 拼接结果写入可复用的 scratch 缓冲后,
+/// 以切片形式拷入长字符串载荷, scratch 容量得以跨拼接复用 (零临时分配,
+/// 对应 C 的 `luaS_createlngstrobj` + copy2buff 直写)。
+pub fn new_long_bytes_slice<'a>(alloc: SlotAlloc, bytes: &[u8]) -> TValue<'a> {
+    debug_assert!(
+        bytes.len() > LUAI_MAXSHORTLEN,
+        "长字符串长度必须大于 LUAI_MAXSHORTLEN"
+    );
+    TValue::LongStr(SimpleRc::<LongString, SlotAlloc>::new_lstr(
+        alloc, None, bytes,
+    ))
+}
+
 /// 确保长字符串有哈希值（惰性计算）。内容经 `contents` 指针取
 /// （外部字符串无内联内容）。
 #[inline]

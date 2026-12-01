@@ -216,6 +216,14 @@ pub struct LuaState<'a> {
     pub call_stack: Vec<crate::objects::CallFrame<'a>>,
     pub stack: Vec<TValue<'a>>,
 
+    /// concat 复用缓冲 — 对应 C luaV_concat 在栈上的 `char buff[]`(copy2buff)。
+    ///
+    /// 每次 OP_CONCAT 把拼接结果先写入这里再 intern/构造长字符串, 容量跨拼接
+    /// 复用, 避免旧版每次 `String::with_capacity` + `i64_to_string` 的两次堆
+    /// 分配与两次释放 (本机 malloc ~62ns, 是 bench_table_hash 的最大热点)。
+    /// 仅持有字节, 不含 GC 根。挂在 LuaState (每协程) 而非 GlobalState, 免共享。
+    pub concat_scratch: Vec<u8>,
+
     /// GC 标记工作栈 —— 跨 GC 周期复用（`collect_gc` 取用后放回）。
     ///
     /// 复用有两个目的：
@@ -428,6 +436,7 @@ impl<'a> LuaState<'a> {
             tbc_list: None,
             call_stack: Vec::new(),
             stack: Vec::new(),
+            concat_scratch: Vec::new(),
             hook_old_pc: 0,
             hook_func: None,
             hook_mask: 0,

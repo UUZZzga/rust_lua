@@ -30,8 +30,8 @@ use crate::tm::{
     try_bini_tm, try_concat_tm, TagMethod, TmCall,
 };
 use crate::vm::{
-    concat_stack, float_to_integer, idiv, is_false, modulus, modulus_float, raw_equal, shiftl,
-    shiftr, to_integer_ns, to_number, to_number_ns, F2IMode,
+    float_to_integer, idiv, is_false, modulus, modulus_float, raw_equal, shiftl, shiftr,
+    to_integer_ns, to_number, to_number_ns, F2IMode,
 };
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -3737,30 +3737,17 @@ impl VmExecutor {
                     state.truncate_live(top - 1);
                     let total = (top - 1).saturating_sub(a);
                     if total > 1 {
-                        // 尝试直接拼接 (对应 luaV_concat 的第一步)
-                        let mut vals: Vec<TValue> = state.stack[a..a + total].to_vec();
-                        let top = vals.len();
-                        match concat_stack(
-                            state.alloc_slot(),
-                            &state.string_table,
-                            &mut vals,
-                            top,
-                            total,
-                        ) {
-                            Ok(()) => {
-                                for (i, v) in vals.into_iter().enumerate() {
-                                    state.stack[a + i] = v;
-                                }
+                        // 尝试直接拼接 (对应 luaV_concat 的第一步) — 原地, 零临时分配
+                        match state.concat_values(top - 1, total) {
+                            Ok(new_top) => {
+                                state.top = new_top;
                                 state.truncate_live(a + 1);
                             }
-                            Err(crate::tm::TagMethodError::ConcatError { .. }) => {
+                            Err(partial_top) => {
                                 // 直接拼接失败,调用 __concat 元方法 (可能 yield)
-                                // concat_stack 可能已拼接栈顶的 string 序列(在 vals 中),
-                                // 必须写回 state.stack 以反映已拼接的结果
-                                state.truncate_live(a);
-                                for val in vals.drain(..) {
-                                    state.push_value(val);
-                                }
+                                // concat_values 可能已拼接栈顶的 string 序列 (已写入栈),
+                                // 同步栈顶后进入元方法拼接循环
+                                state.top = partial_top;
                                 Self::finish_concat_loop(state, a)?;
                             }
                         }
@@ -4074,31 +4061,16 @@ impl VmExecutor {
             if remaining <= 1 {
                 break;
             }
-            let mut vals: Vec<TValue> = state.stack[a..a + remaining].to_vec();
-            let top = vals.len();
-            match concat_stack(
-                state.alloc_slot(),
-                &state.string_table,
-                &mut vals,
-                top,
-                remaining,
-            ) {
-                Ok(()) => {
-                    for (i, v) in vals.into_iter().enumerate() {
-                        state.stack[a + i] = v;
-                    }
-                    state.truncate_live(a + 1);
+            match state.concat_values(state.top, remaining) {
+                Ok(new_top) => {
+                    state.top = new_top;
                     break;
                 }
-                Err(crate::tm::TagMethodError::ConcatError { .. }) => {
-                    // 直接拼接失败,调用 __concat 元方法
-                    // concat_stack 可能已拼接栈顶的 string 序列(在 vals 中),
-                    // 必须写回 state.stack 以反映已拼接的结果,
-                    // 否则会错误地对两个 string 调用 __concat 元方法
-                    state.truncate_live(a);
-                    for val in vals.drain(..) {
-                        state.push_value(val);
-                    }
+                Err(partial_top) => {
+                    // concat_values 可能已拼接栈顶的 string 序列 (已写入栈, 消费槽位
+                    // 已置 Nil), 同步栈顶后继续对新的 top-2/top-1 调用 __concat 元方法
+                    // (否则会错误地对两个 string 调用 __concat 元方法)
+                    state.top = partial_top;
                     let top = state.top;
                     if top < a + 2 {
                         break;
@@ -6286,67 +6258,17 @@ impl VmExecutor {
             state.grow_stack_or_throw(need - state.stack.len());
         }
         state.top = need;
-        // 用 split_off 替代 to_vec+truncate:移动尾部到独立 Vec,避免每个 TValue 的 Rc::clone (atomic inc)
-        // (perf: op_concat 是热路径,to_vec 的 clone 占显著开销;split_off 是 O(剩余长度) 的 memcpy,零 clone)
-        let mut saved_tail: Vec<TValue> =
-            crate::state::take_slots(&mut state.stack[..], a + n, state.top);
-        state.top -= saved_tail.len();
-
-        // split_off 会把 [at,..) 移出 (源槽位成为 moved-out, 不可再被 drop-check 读)
-        state.pad_frame_scratch();
-
-        // 尝试直接拼接 (对应 C 的 luaV_concat)
-        // concat_stack 在栈上操作，失败时返回 ConcatError
-        // 注意: 即使返回 Err, vals 也可能已被部分拼接 (栈顶的 string 序列),
-        // 必须保留 vals 以便写回 state.stack
-        let concat_result = {
-            // split_off 移动操作数到独立 Vec,避免 to_vec 的 clone
-            let mut vals: Vec<TValue> =
-                crate::state::take_slots(&mut state.stack[..], a, state.top);
-            state.top -= vals.len();
-            // split_off 会把 [at,..) 移出 (源槽位成为 moved-out, 不可再被 drop-check 读)
-            state.reset_scratch();
-            state.pad_frame_scratch();
-            let top = vals.len();
-            match concat_stack(state.alloc_slot(), &state.string_table, &mut vals, top, n) {
-                Ok(()) => Ok(vals),
-                Err(e) => Err((e, vals)),
+        // C: luaV_concat(L, n) — 操作数原地留在 state.stack 上直接拼接,
+        // 拼接结果写入可复用的 state.concat_scratch 后 intern/构造长字符串。
+        // 零临时 Vec/字符串分配 (对齐 C 的 copy2buff 栈缓冲语义)。
+        match state.concat_values(need, n) {
+            Ok(new_top) => {
+                // C: L->top.p = ra + 1 (结果在 ra, 消费的槽位已被 concat_values 置 Nil)
+                state.top = new_top;
             }
-        };
-
-        match concat_result {
-            Ok(mut vals) => {
-                // 拼接成功: concat_stack 保证 vals 长度为 1
-                let result = vals
-                    .pop()
-                    .unwrap_or_else(|| state.string_table.intern_value(""));
-                // state.stack 已被 split_off(a) 截断到 a,无需再 truncate
-                state.push_value(result);
-                // saved_tail 必须写回**原位置** `a + n`（C 从不移动帧内其它寄存器 ——
-                // 它只是把 `L->top` 提到 ra+n 让元方法帧在其上临时使用）。原先用
-                // push_value 紧跟结果写回（= a+1），把帧内更高编号的寄存器整体下移
-                // n-1 格，实测 coroutine.lua 的 `a..b..c..a`（__concat yield）随后读到 nil。
-                let tail_pos = a + n;
-                for (i, val) in saved_tail.drain(..).enumerate() {
-                    Self::write_stack_state(state, tail_pos + i, val);
-                }
-                // 关键: live 边界只到拼接结果 (对应 C 的 L->top.p = ra + 1)。
-                // 不能设为 stack.len() — a+n 之上的槽位是"死寄存器"，Vec 表示必须保留
-                // 其值（上面 append 回 saved_tail），但 top 必须只标记 live 区域，
-                // 否则后续 vararg 函数调用 (VARARGPREP: totalargs = top - base) 或
-                // B==0 调用会把死寄存器当成实参。
-                // (CI skynet e2e 实证: 拼接后紧跟的 vararg 调用把上一轮 dispatch 的
-                //  session/source/cmd 混进 `...`)
-                state.top = a + 1;
-            }
-            Err((_, mut vals)) => {
-                // 拼接失败: 尝试 __concat 元方法
-                // 先把 concat_stack 部分拼接的结果写回 state.stack
-                // (否则会对已被拼接的 string 重复调用 __concat，报 "attempt to concatenate a string value")
-                // state.stack 已被 split_off(a) 截断到 a,直接 append 即可
-                for ele in vals.drain(..) {
-                    state.push_value(ele);
-                }
+            Err(partial_top) => {
+                // 同步部分拼接后的逻辑栈顶 (首轮错误时 == need)
+                state.top = partial_top;
                 // C: luaT_tryconcatTM(L) — p1 = top-2, p2 = top-1, res = p1
                 // 循环处理，每次处理 2 个值
                 loop {
@@ -6364,50 +6286,20 @@ impl VmExecutor {
                     if remaining <= 1 {
                         break;
                     }
-                    // split_off 移动 [a..] 到独立 Vec,避免 to_vec 的 clone
-                    let mut vals: Vec<TValue> =
-                        crate::state::take_slots(&mut state.stack[..], a, state.top);
-                    state.top -= vals.len();
-                    // split_off 会把 [at,..) 移出 (源槽位成为 moved-out, 不可再被 drop-check 读)
-                    state.reset_scratch();
-                    state.pad_frame_scratch();
-                    let top = vals.len();
-                    match concat_stack(
-                        state.alloc_slot(),
-                        &state.string_table,
-                        &mut vals,
-                        top,
-                        remaining,
-                    ) {
-                        Ok(()) => {
-                            // concat_stack 后 vals 长度为 1,append 即可
-                            for val in vals.drain(..) {
-                                state.push_value(val);
-                            }
+                    match state.concat_values(state.top, remaining) {
+                        Ok(new_top) => {
+                            state.top = new_top;
                             break;
                         }
-                        Err(crate::tm::TagMethodError::ConcatError { .. }) => {
-                            // concat_stack 可能已拼接栈顶的 string 序列(在 vals 中),
-                            // 必须写回 state.stack 以反映已拼接的结果,
-                            // 否则下次循环会错误地对两个 string 调用 __concat
-                            for val in vals.drain(..) {
-                                state.push_value(val);
-                            }
+                        Err(partial) => {
+                            // concat_values 可能已拼接栈顶的 string 序列 (已写入栈),
+                            // 同步栈顶后继续对新的 top-2/top-1 调用 __concat
+                            state.top = partial;
                             continue;
                         }
                     }
                 }
-                // 结果在 stack[a]
-                // 清除剩余槽位，恢复 saved_tail
-                while state.top > a + 1 {
-                    state.pop_slot();
-                }
-                // 同成功路径: saved_tail 写回原位置 a + n (不动帧内其它寄存器)
-                let tail_pos = a + n;
-                for (i, val) in saved_tail.drain(..).enumerate() {
-                    Self::write_stack_state(state, tail_pos + i, val);
-                }
-                // live 边界只到拼接结果 (对应 C 的 L->top.p = ra + 1)
+                // 结果在 stack[a], live 边界到 a+1 (对应 C 的 L->top.p = ra + 1)
                 state.top = a + 1;
             }
         }

@@ -440,6 +440,35 @@ pub fn i64_str_len(i: LuaInteger) -> usize {
     digits + if i < 0 { 1 } else { 0 }
 }
 
+/// 将 `LuaInteger` 直接以十进制数字节写入缓冲区 (零分配)。
+///
+/// 对应 C 的 `luaO_tostringbuff` 整数分支: 拼接路径 (luaV_concat/copy2buff) 把
+/// 数值格式化进可复用的缓冲区, 避免 `i64_to_string` 的临时 String 分配。
+#[inline]
+pub fn append_i64_to(buf: &mut Vec<u8>, i: LuaInteger) {
+    if i == 0 {
+        buf.push(b'0');
+        return;
+    }
+    if i < 0 {
+        buf.push(b'-');
+    }
+    // MIN_INTEGER 的绝对值用无符号表示 (对应 i64_str_len 的 l_castS2U)
+    let mut v: crate::config::LuaUnsigned = i.unsigned_abs();
+    // i64 最大 20 位数字
+    let mut tmp = [0u8; 20];
+    let mut n = 0usize;
+    while v > 0 {
+        tmp[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        buf.push(tmp[n]);
+    }
+}
+
 // ============================================================================
 // 编译期自检
 // ============================================================================

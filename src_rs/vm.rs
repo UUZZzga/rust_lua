@@ -20,7 +20,8 @@ use crate::config::{
     int_fits_float, number_to_integer, LuaInteger, LuaNumber, LuaUnsigned, INTEGER_BITS,
 };
 use crate::mem::SlotAlloc;
-use crate::objects::TValue;
+use crate::objects::{NilKind, TValue};
+use crate::state::LuaState;
 use crate::strings::{lua_string_as_c_str_ptr, lua_string_as_str, lua_string_eq, lua_string_len};
 use crate::tm::{obj_type_name_, TagMethodError};
 use std::rc::Rc;
@@ -654,164 +655,270 @@ fn value_is_stringable(v: &TValue) -> bool {
     )
 }
 
-fn format_float_len(f: LuaNumber) -> usize {
-    if f.is_nan() {
-        return 3;
-    }
-    if f.is_infinite() {
-        return if f > 0.0 { 3 } else { 4 };
-    }
-    format_float(f).len()
+// ============================================================================
+// concat — 对应 C lvm.c 的 luaV_concat (copy2buff 零临时分配架构)
+// ============================================================================
+
+/// 单轮拼接后需调用者完成的收尾动作。
+///
+/// 拆分「改栈 + 填 scratch」与「查字符串表」两个阶段的原因: intern 需要
+/// `&StringTable` (经 Deref 借用整个 LuaState), 与 `&mut self.stack` 无法
+/// 同时借用 —— 借用检查器正是旧版 op_concat 被迫 take_slots 拷出本地 Vec
+/// (每次拼接 2 次 TValue 堆分配 + 2 次 free) 的根源。阶段分离后两类借用
+/// 不再重叠, 拼接得以在 state.stack 上**原地**进行, 对齐 C 的零分配语义。
+#[derive(Debug)]
+pub enum ConcatAction {
+    /// `scratch[..len]` 为拼接结果字节, intern 后写入 `stack[idx]`
+    Intern { idx: usize, len: usize },
+    /// 拼接结果超长, 用 scratch 内容构造长字符串后写入 `stack[idx]`
+    Long { idx: usize },
+    /// 结果已是字符串值, 已原地就位, 无需写入
+    None,
 }
 
-/// 拼接栈上的值，遇到不可串化的值时返回 ConcatError 让调用者尝试 TM。
+/// [`concat_step`] 的单轮结果。
+#[derive(Debug)]
+pub struct ConcatStep {
+    /// 本轮拼接后的逻辑栈顶
+    pub new_top: usize,
+    /// 剩余待拼接的操作数个数 (对应 C 的 total 递减)
+    pub remaining: usize,
+    /// 收尾动作
+    pub action: ConcatAction,
+}
+
+/// 把单个值追加进拼接缓冲 (零临时分配; 对应 C 的 copy2buff)。
+fn append_val_to_scratch(scratch: &mut Vec<u8>, v: &TValue) {
+    match v {
+        s @ (TValue::LongStr(_) | TValue::ShortStr(_)) => {
+            scratch.extend_from_slice(lua_string_as_str(s).as_bytes())
+        }
+        TValue::Integer(i) => crate::float_utils::append_i64_to(scratch, *i),
+        TValue::Float(f) => scratch.extend_from_slice(format_float(*f).as_bytes()),
+        _ => {}
+    }
+}
+
+/// 执行 luaV_concat 主循环的**单轮**拼接 (只改栈 + 填 scratch, 不查字符串表)。
 ///
-/// 对应 C 源码: luaV_concat
-/// C 逻辑:
-///   1. total==1 → 直接返回
-///   2. 循环 while total>1:
-///      a. top-2 或 top-1 不是字符串且不能转换 → 尝试 TM_CONCAT
-///      b. top-1 是空字符串 → 结果就是 top-2
-///      c. top-2 是空字符串 → 结果就是 top-1
-///      d. 否则收集连续可字符串化的值, 拼接成一个新字符串
-///   3. 减少 total 并调整栈
-///
-/// Scenario: table + string 不可直接拼接
-/// Given: 栈上有 Table 和 Str("hello")
-/// When: 调用 concat_stack(stack, 2, &dmt)
-/// Then: 返回 Err(ConcatError { ... })
-pub fn concat_stack(
-    alloc: SlotAlloc,
-    table: &crate::strings::StringTable,
-    stack: &mut Vec<TValue>,
+/// 操作数为 `stack[top-total .. top)`。消费的槽位被置 Nil (保持已初始化不变量),
+/// 拼接结果占位 `stack[top-n]` (内容可能仍需 intern, 见 [`ConcatAction`])。
+/// 遇到不可串化值时返回 `Err((left_idx, right_idx))` — 两个值仍在栈上,
+/// 由调用方构造报错信息 / 走 __concat 元方法路径。
+pub fn concat_step<'a>(
+    stack: &mut [TValue<'a>],
+    scratch: &mut Vec<u8>,
     top: usize,
     total: usize,
+) -> Result<ConcatStep, (usize, usize)> {
+    debug_assert!(total >= 2);
+    debug_assert!(total <= top && top <= stack.len());
+
+    let v_prev = &stack[top - 2];
+    let v_top = &stack[top - 1];
+
+    let prev_ok =
+        matches!(v_prev, TValue::LongStr(_) | TValue::ShortStr(_)) || to_number(v_prev).is_some();
+    let top_ok =
+        matches!(v_top, TValue::LongStr(_) | TValue::ShortStr(_)) || to_number(v_top).is_some();
+    if !prev_ok || !top_ok {
+        // C: luaT_tryconcatTM(L)
+        return Err((top - 2, top - 1));
+    }
+    // C: isemptystr(s2v(top-1)) → 第二个操作数是空串, 结果就是第一个操作数
+    let is_top_empty = matches!(v_top, ref s @(TValue::LongStr(_) | TValue::ShortStr(_)) if lua_string_len(s) == 0);
+    if is_top_empty {
+        // C: cast_void(tostring(L, s2v(top-2))); → 数字先转字符串 (intern 由调用方收尾)
+        let idx = top - 2;
+        let action = match &stack[idx] {
+            TValue::Integer(i) => {
+                scratch.clear();
+                crate::float_utils::append_i64_to(scratch, *i);
+                ConcatAction::Intern {
+                    idx,
+                    len: scratch.len(),
+                }
+            }
+            TValue::Float(f) => {
+                scratch.clear();
+                scratch.extend_from_slice(format_float(*f).as_bytes());
+                ConcatAction::Intern {
+                    idx,
+                    len: scratch.len(),
+                }
+            }
+            _ => ConcatAction::None,
+        };
+        stack[top - 1] = TValue::Nil(NilKind::Strict);
+        return Ok(ConcatStep {
+            new_top: top - 1,
+            remaining: total - 1,
+            action,
+        });
+    }
+    // C: isemptystr(s2v(top-2)) → 第一个操作数是空串, 结果就是第二个操作数
+    let is_prev_empty = matches!(v_prev, ref s@(TValue::LongStr(_) | TValue::ShortStr(_)) if lua_string_len(s) == 0);
+    if is_prev_empty {
+        let val = std::mem::replace(&mut stack[top - 1], TValue::Nil(NilKind::Strict));
+        let idx = top - 2;
+        let action = match val {
+            TValue::Integer(i) => {
+                scratch.clear();
+                crate::float_utils::append_i64_to(scratch, i);
+                ConcatAction::Intern {
+                    idx,
+                    len: scratch.len(),
+                }
+            }
+            TValue::Float(f) => {
+                scratch.clear();
+                scratch.extend_from_slice(format_float(f).as_bytes());
+                ConcatAction::Intern {
+                    idx,
+                    len: scratch.len(),
+                }
+            }
+            // C: setobjs2s(L, top-2, top-1) — 字符串值直接 move, 零拷贝
+            other => {
+                stack[idx] = other;
+                ConcatAction::None
+            }
+        };
+        return Ok(ConcatStep {
+            new_top: top - 1,
+            remaining: total - 1,
+            action,
+        });
+    }
+    // C: at least two non-empty string values; get as many as possible
+    let mut n: usize = 1;
+    while n < total {
+        let idx = top - n - 1;
+        if !value_is_stringable(&stack[idx]) {
+            break;
+        }
+        n += 1;
+    }
+    // 拼接 n 个值进 scratch — 对应 C 的 copy2buff 直写 (不预扫描长度,
+    // Vec 容量跨拼接复用, 免去旧版每次 String::with_capacity 的堆分配)
+    scratch.clear();
+    for i in 0..n {
+        let idx = top - n + i;
+        append_val_to_scratch(scratch, &stack[idx]);
+    }
+    // 消费 [top-n+1, top), 结果占位 stack[top-n]
+    for slot in &mut stack[top - n + 1..top] {
+        *slot = TValue::Nil(NilKind::Strict);
+    }
+    let idx = top - n;
+    // C: if (tl <= LUAI_MAXSHORTLEN) ts = luaS_newlstr(L, buff, tl);
+    //    else ts = luaS_createlngstrobj(L, tl);
+    let action = if scratch.len() <= crate::strings::LUAI_MAXSHORTLEN {
+        ConcatAction::Intern {
+            idx,
+            len: scratch.len(),
+        }
+    } else {
+        ConcatAction::Long { idx }
+    };
+    Ok(ConcatStep {
+        new_top: idx + 1,
+        remaining: total - (n - 1),
+        action,
+    })
+}
+
+/// 独立栈拼接 (供不持有 LuaState 的调用点与测试使用)。
+///
+/// 对应 C 源码: luaV_concat
+///   1. total==1 → 直接返回
+///   2. 循环 while total>1: 逐轮调用 [`concat_step`] 并按其收尾动作 intern
+///   3. 遇到不可串化值 → 返回 ConcatError 让调用者尝试 TM
+pub fn concat_stack<'a>(
+    alloc: SlotAlloc,
+    table: &crate::strings::StringTable,
+    stack: &mut Vec<TValue<'a>>,
+    top: usize,
+    total: usize,
+    scratch: &mut Vec<u8>,
 ) -> Result<(), TagMethodError> {
     if total <= 1 {
         return Ok(());
     }
-    // top 参数是进入时的 live 长度 (调用方 splice 出的操作数 Vec 的 len);
-    // 循环内会 pop 缩短 Vec, 因此每轮都以当前 len 为逻辑栈顶.
     debug_assert_eq!(top, stack.len());
+    let mut top = top;
     let mut remaining = total;
     while remaining > 1 {
-        let top = stack.len();
-        let v_prev = &stack[top - 2];
-        let v_top = &stack[top - 1];
-
-        let prev_ok = matches!(v_prev, TValue::LongStr(_) | TValue::ShortStr(_))
-            || to_number(v_prev).is_some();
-        let top_ok =
-            matches!(v_top, TValue::LongStr(_) | TValue::ShortStr(_)) || to_number(v_top).is_some();
-
-        if !prev_ok || !top_ok {
-            // C: luaT_tryconcatTM(L);
-            return Err(TagMethodError::ConcatError {
-                left: obj_type_name_(table, v_prev),
-                right: obj_type_name_(table, v_top),
-            });
-        }
-        // C: isemptystr(s2v(top-1)) → 第二个操作数是空串
-        let is_top_empty = matches!(v_top,ref s @(TValue::LongStr(_) | TValue::ShortStr(_)) if lua_string_len(s) == 0);
-        if is_top_empty {
-            // C: cast_void(tostring(L, s2v(top-2))); → 结果就是第一个操作数
-            // 确保 top-2 是字符串形式 (对于数字做转换)
-            let idx = top - 2;
-            match &stack[idx] {
-                TValue::Integer(i) => {
-                    let i = *i;
-                    stack[idx] = string_from_int(table, i);
-                }
-                TValue::Float(f) => {
-                    let f = *f;
-                    stack[idx] = string_from_float(table, f);
-                }
-                _ => {}
+        match concat_step(stack, scratch, top, remaining) {
+            Err((l, r)) => {
+                return Err(TagMethodError::ConcatError {
+                    left: obj_type_name_(table, &stack[l]),
+                    right: obj_type_name_(table, &stack[r]),
+                });
             }
-            stack.pop(); // 移除空的 top-1
-            remaining -= 1;
-            continue;
-        }
-        // C: isemptystr(s2v(top-2)) → 第一个操作数是空串
-        let is_prev_empty = matches!(v_prev, ref s@(TValue::LongStr(_) | TValue::ShortStr(_)) if lua_string_len(s) == 0);
-        if is_prev_empty {
-            // C: setobjs2s(L, top-2, top-1); → 结果就是第二个操作数
-            //     cast_void(tostring(L, s2v(top-2))); → 将其转为字符串
-            let val = stack.pop().unwrap();
-            let idx = top - 2;
-            // 将数字转为字符串 (与 C 的 tostring 一致)
-            let val = match val {
-                TValue::Integer(i) => string_from_int(table, i),
-                TValue::Float(f) => string_from_float(table, f),
-                other => other,
-            };
-            stack[idx] = val;
-            remaining -= 1;
-            continue;
-        }
-        // C: at least two non-empty string values; get as many as possible
-        let mut total_len = value_str_len(v_top);
-        let mut n: usize = 1;
-        while n < remaining {
-            let idx = top - n - 1;
-            if !value_is_stringable(&stack[idx]) {
-                break;
+            Ok(step) => {
+                top = step.new_top;
+                remaining = step.remaining;
+                match step.action {
+                    ConcatAction::Intern { idx, len } => {
+                        stack[idx] = table.intern_bytes(&scratch[..len]);
+                    }
+                    ConcatAction::Long { idx } => {
+                        stack[idx] = crate::strings::new_long_bytes_slice(alloc, scratch);
+                    }
+                    ConcatAction::None => {}
+                }
             }
-            let l = value_str_len(&stack[idx]);
-            total_len += l;
-            n += 1;
         }
-        // 拼接 n 个值 — 对应 C 的 lvm.c:711-714:
-        // if (tl <= LUAI_MAXSHORTLEN) ts = luaS_newlstr(L, buff, tl);
-        // 短字符串走 intern (查表去重), 长字符串直接构造
-        let mut result = String::with_capacity(total_len + 1);
-        for i in 0..n {
-            let idx = top - n + i;
-            append_val_to_string(&mut result, &stack[idx]);
-        }
-        let ls = if result.len() <= crate::strings::LUAI_MAXSHORTLEN {
-            // 短字符串: 走 intern 复用
-            table.intern_value(&result)
-        } else {
-            // 长字符串: new_long_str_from_string 内部会追加 NUL 终止符
-            crate::strings::new_long_str_from_string(alloc, result)
-        };
-        let target_idx = top - n;
-        stack[target_idx] = ls;
-        crate::state::truncate_live_vec(stack, top, target_idx + 1);
-        unsafe { stack.set_len(target_idx + 1) };
-        remaining -= n - 1;
     }
+    // 本包装面向独立 Vec (len == top): 拼接消费的槽位已全部置 Nil,
+    // 收缩 Vec 以恢复旧版 concat_stack 的「返回后 len == 逻辑栈顶」行为。
+    debug_assert!(stack[top..].iter().all(|v| matches!(v, TValue::Nil(_))));
+    stack.truncate(top);
     Ok(())
 }
 
-fn string_from_int<'a>(table: &crate::strings::StringTable, i: LuaInteger) -> TValue<'a> {
-    let s = crate::float_utils::i64_to_string(i);
-    // 对应 C 的 tostringbuff: 短字符串走 intern (luaS_newlstr → internshrstr)
-    table.intern_value(&s)
-}
-
-fn string_from_float<'a>(table: &crate::strings::StringTable, f: LuaNumber) -> TValue<'a> {
-    let s = format_float(f);
-    // 对应 C 的 tostringbuff: 短字符串走 intern (luaS_newlstr → internshrstr)
-    table.intern_value(&s)
-}
-
-fn value_str_len(v: &TValue) -> usize {
-    match v {
-        s @ (TValue::LongStr(_) | TValue::ShortStr(_)) => lua_string_len(s),
-        TValue::Integer(i) => crate::float_utils::i64_str_len(*i),
-        TValue::Float(f) => format_float_len(*f),
-        _ => 0,
-    }
-}
-
-fn append_val_to_string(buf: &mut String, v: &TValue) {
-    match v {
-        s @ (TValue::LongStr(_) | TValue::ShortStr(_)) => buf.push_str(lua_string_as_str(s)),
-        TValue::Integer(i) => buf.push_str(&crate::float_utils::i64_to_string(*i)),
-        TValue::Float(f) => buf.push_str(&format_float(*f)),
-        _ => {}
+impl<'a> LuaState<'a> {
+    /// VM 主路径的原地拼接 — 对应 C 的 `luaV_concat(L, total)` 直接在
+    /// `L->stack` 上操作, 操作数留在 state.stack, 无任何临时 Vec/字符串分配。
+    ///
+    /// 拼接结果写入栈, 消费槽位置 Nil; **不修改 state.top**, 由调用方按返回值调整。
+    ///
+    /// 返回 `Ok(new_top)`: 拼接完成, 逻辑栈顶为 new_top (结果在 stack[new_top-1])。
+    /// 返回 `Err(partial_top)`: 存在不可串化值; 已完成的部分拼接已写入栈
+    /// (消费槽位已置 Nil), partial_top 为当前逻辑栈顶, 调用方应同步 state.top
+    /// 并走 __concat 元方法路径 (对应 C 的 luaT_tryconcatTM)。
+    #[cfg_attr(not(size_optimized), inline)]
+    pub fn concat_values(&mut self, top: usize, total: usize) -> Result<usize, usize> {
+        if total <= 1 {
+            return Ok(top);
+        }
+        debug_assert!(total <= top && top <= self.stack.len());
+        let mut top = top;
+        let mut remaining = total;
+        while remaining > 1 {
+            match concat_step(&mut self.stack, &mut self.concat_scratch, top, remaining) {
+                Err((_, _)) => return Err(top),
+                Ok(step) => {
+                    top = step.new_top;
+                    remaining = step.remaining;
+                    match step.action {
+                        ConcatAction::Intern { idx, len } => {
+                            let ts = self.string_table.intern_bytes(&self.concat_scratch[..len]);
+                            self.stack[idx] = ts;
+                        }
+                        ConcatAction::Long { idx } => {
+                            let alloc = self.alloc_slot();
+                            let v =
+                                crate::strings::new_long_bytes_slice(alloc, &self.concat_scratch);
+                            self.stack[idx] = v;
+                        }
+                        ConcatAction::None => {}
+                    }
+                }
+            }
+        }
+        Ok(top)
     }
 }
 
@@ -1741,7 +1848,15 @@ mod tests {
         let tb = StringTable::new();
         let mut stack = vec![(tb.intern_value("hello")), (tb.intern_value("world"))];
         let len_before = stack.len();
-        concat_stack(alloc.slot(), &tb, &mut stack, len_before, 2).unwrap();
+        concat_stack(
+            alloc.slot(),
+            &tb,
+            &mut stack,
+            len_before,
+            2,
+            &mut Vec::new(),
+        )
+        .unwrap();
         assert_eq!(stack.len(), len_before - 1);
         if let ref s @ (TValue::LongStr(_) | TValue::ShortStr(_)) = stack[0] {
             assert_eq!(lua_string_as_str(s), "helloworld");
@@ -1755,7 +1870,7 @@ mod tests {
         let tb = StringTable::new();
         let mut stack = vec![(tb.intern_value("hello"))];
         let top = stack.len();
-        concat_stack(alloc.slot(), &tb, &mut stack, top, 1).unwrap();
+        concat_stack(alloc.slot(), &tb, &mut stack, top, 1, &mut Vec::new()).unwrap();
         assert_eq!(stack.len(), 1);
     }
     #[test]
@@ -1768,7 +1883,7 @@ mod tests {
             (tb.intern_value("c")),
         ];
         let top = stack.len();
-        concat_stack(alloc.slot(), &tb, &mut stack, top, 3).unwrap();
+        concat_stack(alloc.slot(), &tb, &mut stack, top, 3, &mut Vec::new()).unwrap();
         assert_eq!(stack.len(), 1);
         if let ref s @ (TValue::LongStr(_) | TValue::ShortStr(_)) = stack[0] {
             assert_eq!(lua_string_as_str(s), "abc");
@@ -1782,7 +1897,7 @@ mod tests {
         let tb = StringTable::new();
         let mut stack = vec![(tb.intern_value("x=")), TValue::Integer(42)];
         let top = stack.len();
-        concat_stack(alloc.slot(), &tb, &mut stack, top, 2).unwrap();
+        concat_stack(alloc.slot(), &tb, &mut stack, top, 2, &mut Vec::new()).unwrap();
         if let ref s @ (TValue::LongStr(_) | TValue::ShortStr(_)) = stack[0] {
             assert_eq!(lua_string_as_str(s), "x=42");
         } else {
@@ -1795,7 +1910,7 @@ mod tests {
         let tb = StringTable::new();
         let mut stack = vec![(tb.intern_value("")), (tb.intern_value("world"))];
         let top = stack.len();
-        concat_stack(alloc.slot(), &tb, &mut stack, top, 2).unwrap();
+        concat_stack(alloc.slot(), &tb, &mut stack, top, 2, &mut Vec::new()).unwrap();
         assert_eq!(stack.len(), 1);
         if let ref s @ (TValue::LongStr(_) | TValue::ShortStr(_)) = stack[0] {
             assert_eq!(lua_string_as_str(s), "world");
