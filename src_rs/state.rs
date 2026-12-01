@@ -1146,8 +1146,10 @@ impl<'a> LuaState<'a> {
     /// 与 [`Self::clear_nontrivial_range`] 语义相同 (释放 `[func, hi)` 中非 trivial
     /// 槽位的引用并把它们置 Nil), 区别只在调用上下文已知的信息:
     /// - `func` 槽恒为本帧被调闭包 (LClosure, 非 trivial) → 免去该槽的 tag 判别;
-    /// - 元方法帧清算长度恒为 3 (`[func, func+3)`, 见 `call_meta_frame` 的上界说明),
-    ///   循环边界由调用方直接给出, 省掉 `to.min(len)` 与非内联函数调用。
+    /// - 绝大多数情形清算长度恒为 3 (`[func, func+3)`, 见 `call_meta_frame` 的上界说明),
+    ///   故该情形展开为直线代码 —— 每槽单条 tag 比较 (与 `write_stack` 同款
+    ///   `holds_ref`), 跳过循环计数与 4 变体 `matches!` 的位掩码/多分支。
+    ///   实测该函数在 `bench_metamethod` 中每次元方法返回执行一次 (profile 38 instr/次)。
     ///
     /// 上界仍与 `stack.len()` 取 min: 高于物理长度的槽位从未写入, 不存在需要释放的值。
     #[cfg(feature = "fast_unsafe")]
@@ -1162,17 +1164,49 @@ impl<'a> LuaState<'a> {
             let p = self.stack.as_mut_ptr().add(func);
             // func 槽 = 本帧闭包: 必持有引用, 直接按赋值语义释放 (不判 tag)
             *p = TValue::Nil(NilKind::Strict);
+            // 常规范畴 [func+1, func+3): p1 / p2 两个实参槽
+            if end <= func + 3 {
+                let s1 = p.add(1);
+                if end > func + 1 {
+                    if (*s1).holds_ref() {
+                        *s1 = TValue::Nil(NilKind::Strict);
+                    } else {
+                        s1.write(TValue::Nil(NilKind::Strict));
+                    }
+                }
+                if end > func + 2 {
+                    let s2 = p.add(2);
+                    if (*s2).holds_ref() {
+                        *s2 = TValue::Nil(NilKind::Strict);
+                    } else {
+                        s2.write(TValue::Nil(NilKind::Strict));
+                    }
+                }
+                return;
+            }
+            // 冷门: 被调帧上界高于三槽 (元方法 proto 有更多寄存器)
             let mut i = 1;
             while func + i < end {
                 let slot = p.add(i);
-                if !matches!(
-                    &*slot,
-                    TValue::Nil(_) | TValue::Boolean(_) | TValue::Integer(_) | TValue::Float(_)
-                ) {
+                if (*slot).holds_ref() {
                     *slot = TValue::Nil(NilKind::Strict);
+                } else {
+                    slot.write(TValue::Nil(NilKind::Strict));
                 }
                 i += 1;
             }
+        }
+    }
+
+    /// 弹出 call_info 顶条目并**就地**释放 —— 返回路径专用。
+    ///
+    /// 与 `call_info.pop()` 语义等价 (丢弃顶条目), 但 `truncate` 让 drop 直接发生在
+    /// 原槽位上, 不把条目 (含 112B 的 `FullCallInfo` 变体) 逐字节搬到返回值临时区。
+    #[inline(always)]
+    pub fn pop_call_info(&mut self) {
+        let n = self.call_info.len();
+        if n > 0 {
+            self.call_info.truncate(n - 1);
         }
     }
 

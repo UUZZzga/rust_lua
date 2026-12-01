@@ -3012,17 +3012,7 @@ impl VmExecutor {
     /// 实测汇编见 execute.rs 的 write_stack 文档与 CLAUDE.md「TValue 变体顺序」。
     #[inline(always)]
     fn old_slot_holds_ref(old: &TValue<'_>) -> bool {
-        matches!(
-            old,
-            TValue::ShortStr(_)
-                | TValue::LongStr(_)
-                | TValue::Table(_)
-                | TValue::LClosure(_)
-                | TValue::CClosure(_)
-                | TValue::RustClosure(_)
-                | TValue::UserData(_)
-                | TValue::Thread(_)
-        )
+        old.holds_ref()
     }
 
     /// `probe_wstack` 探针: 写目标必须落在「已初始化」范围内
@@ -8404,7 +8394,7 @@ impl VmExecutor {
                 Self::call_hook(state, "return", -1, None, ftransfer, nresults as i32)?;
             }
             // close 成功: 弹出 call_info (对应 C 的 luaD_poscall: L->ci = L->ci->previous)
-            state.call_info.pop();
+            state.pop_call_info();
             // perf: 直接在栈上 move 结果, 避免中间 Vec 分配
             // 旧实现: Vec::new() + push(take) + 再写回目标位置 → 1 次 malloc + N 次 push
             // 新实现: 先 resize 目标区间, 用 mem::take 直接从源位置移到目标位置
@@ -8564,7 +8554,7 @@ impl VmExecutor {
                 Self::call_hook(state, "return", -1, None, 0, 0)?;
             }
             // close 成功: 弹出 call_info (对应 C 的 luaD_poscall: L->ci = L->ci->previous)
-            state.call_info.pop();
+            state.pop_call_info();
             state.base = frame.base as usize;
             state.pad_frame_scratch();
             state.pc = frame.return_pc as usize;
@@ -8719,7 +8709,7 @@ impl VmExecutor {
                 Self::call_hook(state, "return", -1, None, ftransfer, 1)?;
             }
             // close 成功: 弹出 call_info (对应 C 的 luaD_poscall: L->ci = L->ci->previous)
-            state.call_info.pop();
+            state.pop_call_info();
             state.base = frame.base as usize;
             state.pad_frame_scratch();
             state.pc = frame.return_pc as usize;

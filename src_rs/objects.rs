@@ -735,6 +735,27 @@ impl<'a> TValue<'a> {
         }
     }
 
+    /// 槽值是否持有引用计数 —— 覆盖写之前必须先 `drop` 释放, 否则泄漏。
+    ///
+    /// 依赖枚举的**变体顺序不变式**: 8 个持有引用的变体连续位于 tag 尾部
+    /// (ShortStr..=Thread)。落在连续 tag 区间上的 `matches!` 只发一条比较
+    /// (`cmpb $7, (slot); jae`); 重排变体顺序会退化为「范围保护 + 位掩码」两分支。
+    /// 各处「覆盖写旧值」的实现 (VM 栈写 / scratch 写 / 元方法帧清算) 统一走本判定。
+    #[inline(always)]
+    pub(crate) fn holds_ref(&self) -> bool {
+        matches!(
+            self,
+            TValue::ShortStr(_)
+                | TValue::LongStr(_)
+                | TValue::Table(_)
+                | TValue::LClosure(_)
+                | TValue::CClosure(_)
+                | TValue::RustClosure(_)
+                | TValue::UserData(_)
+                | TValue::Thread(_)
+        )
+    }
+
     /// 是否为 nil（任何子变体）
     ///
     /// Scenario: 判断是否为 nil
