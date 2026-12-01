@@ -71,7 +71,23 @@ fn reserve_hash_slot<'a>(
     key: &TValue<'a>,
     is_nil: bool,
 ) -> Result<(), AllocFailed> {
-    if is_nil || data.idx_get(key).is_some() {
+    if is_nil {
+        return Ok(());
+    }
+    // 快路径: 即使 key 是新键, 只要两个缓冲区都还有余量, 后续 push/insert_unique
+    // 也不会分配 —— 此时「探测 key 是否存在」纯属浪费 (那次探测的唯一目的就是
+    // 避免对已存在键做多余扩容)。`t[k] = v` 更新已有键是表写入最常见形态,
+    // 旧版这里每次都多做一次完整探测 (hash + 探测 + TValue 比较)。
+    let buckets_roomy = data.hash_buckets.len() < data.hash_buckets.capacity();
+    let index_roomy = match data.key_to_bucket.as_ref() {
+        Some(ktb) => ktb.len() < ktb.capacity(),
+        // 索引块尚未创建 → 必须走慢路径分配
+        None => false,
+    };
+    if buckets_roomy && index_roomy {
+        return Ok(());
+    }
+    if data.idx_get(key).is_some() {
         return Ok(());
     }
     if data.hash_buckets.try_reserve(1).is_err() {
@@ -81,6 +97,19 @@ fn reserve_hash_slot<'a>(
         return Err(AllocFailed);
     }
     Ok(())
+}
+
+/// 覆盖写一个**已初始化**的表槽位 —— trivial 旧值 (整数/浮点/布尔/nil) 无需析构,
+/// 直接覆盖以免走 `drop_glue<TValue>` 的动态分派 (表写入的最常见场景, profile 中
+/// `drop_glue<TValue>` 单独占 7%)。
+#[inline]
+fn write_slot<'a>(dst: &mut TValue<'a>, val: TValue<'a>) {
+    if dst.holds_ref() {
+        *dst = val;
+    } else {
+        // SAFETY: 旧值不持有引用 (无 Drop 副作用), 覆盖写不会泄漏资源。
+        unsafe { std::ptr::write(dst, val) };
+    }
 }
 
 // ============================================================================
@@ -533,9 +562,9 @@ impl<'a> Table<'a> {
                 let idx = (*i - 1) as usize;
                 if idx < data.array.len() {
                     if is_nil {
-                        data.array[idx] = TValue::Nil(NilKind::Empty);
+                        write_slot(&mut data.array[idx], TValue::Nil(NilKind::Empty));
                     } else {
-                        data.array[idx] = value;
+                        write_slot(&mut data.array[idx], value);
                     }
                     return;
                 }
@@ -552,9 +581,9 @@ impl<'a> Table<'a> {
                         let idx = (i - 1) as usize;
                         if idx < data.array.len() {
                             if is_nil {
-                                data.array[idx] = TValue::Nil(NilKind::Empty);
+                                write_slot(&mut data.array[idx], TValue::Nil(NilKind::Empty));
                             } else {
-                                data.array[idx] = value;
+                                write_slot(&mut data.array[idx], value);
                             }
                             return;
                         }
@@ -580,9 +609,9 @@ impl<'a> Table<'a> {
             let idx = (key - 1) as usize;
             if idx < data.array.len() {
                 if is_nil {
-                    data.array[idx] = TValue::Nil(NilKind::Empty);
+                    write_slot(&mut data.array[idx], TValue::Nil(NilKind::Empty));
                 } else {
-                    data.array[idx] = value;
+                    write_slot(&mut data.array[idx], value);
                 }
                 return;
             }
@@ -616,7 +645,7 @@ impl<'a> Table<'a> {
         };
         // 先检查 key 是否已存在，避免克隆 key
         if let Some(idx) = data.idx_get(key) {
-            data.hash_buckets[idx].1 = val;
+            write_slot(&mut data.hash_buckets[idx].1, val);
             return;
         }
         if is_nil {

@@ -1209,7 +1209,15 @@ impl<'a> TableData<'a> {
     pub fn idx_get(&self, key: &TValue<'a>) -> Option<usize> {
         let ktb = self.key_to_bucket.as_ref()?;
         let hash = tvalue_fx_hash(key);
-        ktb.find(hash, |(k, _)| k == key).map(|(_, idx)| *idx)
+        // perf: 探测闭包对每个 tag 命中的候选做一次完整 TValue 比较。短字符串
+        // 已 intern (同内容必为同一对象), 直接指针比较即可 —— 避免调用未内联的
+        // 20 分支 `PartialEq for TValue` (profile 中该 eq 占 ~7%, 每次都是一次
+        // 函数调用)。
+        ktb.find(hash, |(k, _)| match (k, key) {
+            (TValue::ShortStr(a), TValue::ShortStr(b)) => ArcRc::ptr_eq(a, b),
+            _ => k == key,
+        })
+        .map(|(_, idx)| *idx)
     }
 
     /// 索引写入前的容量预留 —— 保证 `key_to_bucket` 存在且还能容纳 1 个条目

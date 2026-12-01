@@ -440,33 +440,54 @@ pub fn i64_str_len(i: LuaInteger) -> usize {
     digits + if i < 0 { 1 } else { 0 }
 }
 
+/// 两位十进制数字查表 (00..99 的 ASCII 双字节) —— 把整数格式化的除法次数减半。
+const fn build_digit_pairs() -> [u8; 200] {
+    let mut a = [0u8; 200];
+    let mut i = 0usize;
+    while i < 100 {
+        a[i * 2] = b'0' + (i / 10) as u8;
+        a[i * 2 + 1] = b'0' + (i % 10) as u8;
+        i += 1;
+    }
+    a
+}
+static DIGIT_PAIRS: [u8; 200] = build_digit_pairs();
+
 /// 将 `LuaInteger` 直接以十进制数字节写入缓冲区 (零分配)。
 ///
 /// 对应 C 的 `luaO_tostringbuff` 整数分支: 拼接路径 (luaV_concat/copy2buff) 把
 /// 数值格式化进可复用的缓冲区, 避免 `i64_to_string` 的临时 String 分配。
+///
+/// perf: 先在栈上定长缓冲里从尾部倒写 (两位一除 + 查表), 最后单次
+/// `extend_from_slice` 拷入 —— 消除旧版逐位 `Vec::push` 的每次容量检查
+/// (profile 中 `Vec::push_mut` 单独占 ~3%)。
 #[inline]
 pub fn append_i64_to(buf: &mut Vec<u8>, i: LuaInteger) {
-    if i == 0 {
-        buf.push(b'0');
-        return;
-    }
-    if i < 0 {
-        buf.push(b'-');
-    }
+    let mut tmp = [0u8; 20];
+    let mut n = tmp.len();
     // MIN_INTEGER 的绝对值用无符号表示 (对应 i64_str_len 的 l_castS2U)
     let mut v: crate::config::LuaUnsigned = i.unsigned_abs();
-    // i64 最大 20 位数字
-    let mut tmp = [0u8; 20];
-    let mut n = 0usize;
-    while v > 0 {
-        tmp[n] = b'0' + (v % 10) as u8;
-        v /= 10;
-        n += 1;
+    while v >= 100 {
+        let r = (v % 100) as usize * 2;
+        v /= 100;
+        n -= 2;
+        tmp[n] = DIGIT_PAIRS[r];
+        tmp[n + 1] = DIGIT_PAIRS[r + 1];
     }
-    while n > 0 {
+    if v >= 10 {
+        let r = v as usize * 2;
+        n -= 2;
+        tmp[n] = DIGIT_PAIRS[r];
+        tmp[n + 1] = DIGIT_PAIRS[r + 1];
+    } else {
         n -= 1;
-        buf.push(tmp[n]);
+        tmp[n] = b'0' + v as u8;
     }
+    if i < 0 {
+        n -= 1;
+        tmp[n] = b'-';
+    }
+    buf.extend_from_slice(&tmp[n..]);
 }
 
 // ============================================================================

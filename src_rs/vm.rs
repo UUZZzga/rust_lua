@@ -808,7 +808,15 @@ pub fn concat_step<'a>(
     }
     // 消费 [top-n+1, top), 结果占位 stack[top-n]
     for slot in &mut stack[top - n + 1..top] {
-        *slot = TValue::Nil(NilKind::Strict);
+        // perf: trivial 类型 (Integer/Float/Boolean/Nil) 无需析构 —— 直接覆盖,
+        // 免去一次 `drop_glue<TValue>` 动态分派 (拼接操作数里整数最常见,
+        // profile 中 drop_glue 占 ~7%)。
+        if slot.holds_ref() {
+            *slot = TValue::Nil(NilKind::Strict);
+        } else {
+            // SAFETY: 旧值不持有引用 (无 Drop 副作用), 覆盖写不会泄漏资源。
+            unsafe { std::ptr::write(slot, TValue::Nil(NilKind::Strict)) };
+        }
     }
     let idx = top - n;
     // C: if (tl <= LUAI_MAXSHORTLEN) ts = luaS_newlstr(L, buff, tl);
